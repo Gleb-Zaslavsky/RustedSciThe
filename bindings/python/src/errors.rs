@@ -109,6 +109,7 @@ native_error_kinds!(rustedscithe_core::numerical::BDF::BDF_api::BdfSolveError {
     rustedscithe_core::numerical::BDF::BDF_api::BdfSolveError::EventEvaluation(_) => "EventEvaluation",
     rustedscithe_core::numerical::BDF::BDF_api::BdfSolveError::EventScan(_) => "EventScan",
     rustedscithe_core::numerical::BDF::BDF_api::BdfSolveError::Sampling(_) => "Sampling",
+    rustedscithe_core::numerical::BDF::BDF_api::BdfSolveError::DenseHistory(_) => "DenseHistory",
     rustedscithe_core::numerical::BDF::BDF_api::BdfSolveError::TerminalEventRequiresFreshRestart => "TerminalEventRequiresFreshRestart",
 });
 

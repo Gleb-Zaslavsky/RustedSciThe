@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use nalgebra::{DMatrix, DVector};
 use pyo3::prelude::*;
-use pyo3::types::PyAny;
+use pyo3::types::{PyAny, PyDict};
 
 use crate::aot::{generated_config, map_backend_error, provenance_fields, symbolic_backend};
 use crate::contract::SolverOptions;
@@ -25,6 +25,7 @@ use crate::telemetry::write_report;
 use rustedscithe_core::numerical::BDF::BDF_api::{
     BdfSolveError, BdfSolverOptions, BdfTelemetryMode, ODEsolver,
 };
+use rustedscithe_core::numerical::interpolation::nordsieck_dense_history::DenseHistoryConfig;
 use rustedscithe_core::numerical::interpolation::trajectory_sampling::SampleGrid;
 use rustedscithe_core::symbolic::ivp_telemetry::IvpLambdifyExecutionPolicy;
 
@@ -247,6 +248,9 @@ pub(crate) fn map_bdf_error(error: BdfSolveError) -> PyErr {
             BdfSolveError::EventEvaluation(error) => SolverError::new_err(error.to_string()),
             BdfSolveError::EventScan(error) => SolverError::new_err(error.to_string()),
             BdfSolveError::Sampling(error) => SolverError::new_err(error.to_string()),
+            BdfSolveError::DenseHistory(error) => {
+                InvalidConfigurationError::new_err(error.to_string())
+            }
             BdfSolveError::Cancelled { .. } => SolverError::new_err(error.to_string()),
         },
         "solve",
@@ -274,6 +278,15 @@ pub(crate) fn bdf_sample_grid(
             .map_err(|error| InvalidConfigurationError::new_err(error.to_string())),
         (None, None) => Ok(None),
     }
+}
+
+fn bdf_dense_history_config(max_bytes: Option<usize>) -> PyResult<Option<DenseHistoryConfig>> {
+    max_bytes
+        .map(|bytes| {
+            DenseHistoryConfig::new(bytes)
+                .map_err(|error| InvalidConfigurationError::new_err(error.to_string()))
+        })
+        .transpose()
 }
 
 /// Detached result of one BDF integration.
@@ -661,7 +674,7 @@ impl BdfSolver {
     /// `rtol`, `atol`, `first_step`, `max_bdf_order`, and `max_steps` control
     /// integration. `options` selects the symbolic and linear routes.
     #[new]
-    #[pyo3(signature=(expressions, state_variables, time_variable, y0, t0, t_end, max_step, rtol=1e-6, atol=1e-8, options=None, parameters=None, parameter_values=None, first_step=None, max_bdf_order=5, max_steps=1_000_000, substitutions=None, sample_count=None, sample_times=None))]
+    #[pyo3(signature=(expressions, state_variables, time_variable, y0, t0, t_end, max_step, rtol=1e-6, atol=1e-8, options=None, parameters=None, parameter_values=None, first_step=None, max_bdf_order=5, max_steps=1_000_000, substitutions=None, sample_count=None, sample_times=None, dense_history_max_bytes=None))]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         expressions: Vec<PyExpr>,
@@ -682,6 +695,7 @@ impl BdfSolver {
         substitutions: Option<HashMap<String, PyExpr>>,
         sample_count: Option<usize>,
         sample_times: Option<Vec<f64>>,
+        dense_history_max_bytes: Option<usize>,
     ) -> PyResult<Self> {
         validate_names(&state_variables, "state_variables")?;
         if expressions.len() != state_variables.len() {
@@ -825,6 +839,9 @@ impl BdfSolver {
                 .try_with_sample_grid(grid)
                 .map_err(|error| InvalidConfigurationError::new_err(error.to_string()))?;
         }
+        if let Some(config) = bdf_dense_history_config(dense_history_max_bytes)? {
+            native_options = native_options.with_dense_history(config);
+        }
         if options.execution() == "aot" {
             native_options =
                 native_options.with_generated_backend_config(generated_config(&options)?);
@@ -893,6 +910,25 @@ impl BdfSolver {
         );
         let panic_state = self.panic_state.clone();
         panic_state.run("solve", "bdf", &route, || self.solve_inner())
+    }
+
+    /// Evaluate arbitrary times after solve when `dense_history_max_bytes`
+    /// was enabled. Returns one state row per query time.
+    pub fn sample_dense_history_at(&self, times: Vec<f64>) -> PyResult<Vec<Vec<f64>>> {
+        let states = self
+            .solver
+            .sample_dense_history_at(&times)
+            .map_err(|error| InvalidConfigurationError::new_err(error.to_string()))?;
+        Ok(states
+            .row_iter()
+            .map(|row| row.iter().copied().collect())
+            .collect())
+    }
+
+    /// Describe retained-history coverage and memory use; no history is
+    /// allocated when retention was not configured.
+    pub fn dense_history_info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        crate::dense_history::history_info(py, self.solver.dense_history_ref())
     }
 
     /// Starts a fresh solve from `y0` on the configured interval, retaining
@@ -1159,7 +1195,7 @@ impl BdfCallbackSolver {
     /// `y0`, interval and tolerance controls have the same meaning as in
     /// [`BdfSolver`].
     #[new]
-    #[pyo3(signature=(state_dimension, t0, t_end, max_step, y0, residual_callback, jacobian_callback=None, rtol=1e-6, atol=1e-8, options=None, first_step=None, max_bdf_order=5, max_steps=1_000_000, sample_count=None, sample_times=None))]
+    #[pyo3(signature=(state_dimension, t0, t_end, max_step, y0, residual_callback, jacobian_callback=None, rtol=1e-6, atol=1e-8, options=None, first_step=None, max_bdf_order=5, max_steps=1_000_000, sample_count=None, sample_times=None, dense_history_max_bytes=None))]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         state_dimension: usize,
@@ -1177,6 +1213,7 @@ impl BdfCallbackSolver {
         max_steps: usize,
         sample_count: Option<usize>,
         sample_times: Option<Vec<f64>>,
+        dense_history_max_bytes: Option<usize>,
     ) -> PyResult<Self> {
         if state_dimension == 0 {
             return Err(InvalidConfigurationError::new_err(
@@ -1284,6 +1321,9 @@ impl BdfCallbackSolver {
                 .try_with_sample_grid(grid)
                 .map_err(|error| InvalidConfigurationError::new_err(error.to_string()))?;
         }
+        if let Some(config) = bdf_dense_history_config(dense_history_max_bytes)? {
+            native_options = native_options.with_dense_history(config);
+        }
         let mut solver = ODEsolver::new_with_options(native_options);
         let jacobian_source = if let Some(jacobian) = jacobian {
             let residual_callback = move |time: f64, state: &DVector<f64>| residual(time, state);
@@ -1334,6 +1374,23 @@ impl BdfCallbackSolver {
             result.map_err(map_bdf_error)?;
             Ok(BdfSolution::from_solver(&self.solver))
         })
+    }
+
+    /// Evaluate bounded native dense history after solve when configured.
+    pub fn sample_dense_history_at(&self, times: Vec<f64>) -> PyResult<Vec<Vec<f64>>> {
+        let states = self
+            .solver
+            .sample_dense_history_at(&times)
+            .map_err(|error| InvalidConfigurationError::new_err(error.to_string()))?;
+        Ok(states
+            .row_iter()
+            .map(|row| row.iter().copied().collect())
+            .collect())
+    }
+
+    /// Describe retained-history coverage and memory use.
+    pub fn dense_history_info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        crate::dense_history::history_info(py, self.solver.dense_history_ref())
     }
 
     /// Starts a fresh callback-driven solve from `y0` on the configured interval.

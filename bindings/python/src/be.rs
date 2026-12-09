@@ -461,6 +461,7 @@ fn resample_be_solution<'py>(
     ))
 }
 
+/// Fixed-step implicit Euler solver for symbolic ODE initial-value problems.
 #[pyclass(name = "BackwardEulerSolver", module = "rustedscithe", unsendable)]
 pub struct BackwardEulerSolver {
     solver: BE,

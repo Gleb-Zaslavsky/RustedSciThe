@@ -1,5 +1,18 @@
 # Stiff API
 
+## Post-Solve Dense Queries
+
+For BDF and LSODE2, `StiffSolverRequest.bdf(...)` and
+`StiffSolverRequest.lsode2(...)` forward an optional `dense_history_max_bytes`
+setting to the native solver. After `prepared.solve()`, call
+`prepared.sample_dense_history_at(times)` to evaluate the retained native
+polynomial history; `prepared.dense_history_info()` reports its byte usage and
+retained time interval. The byte budget is required to be positive and bounds
+retained segments; queries outside the interval still in memory fail with a
+typed postprocessing error. No history is retained by default. Radau already
+provides its own dense-output solution object; this history option is specific
+to BDF and LSODE2.
+
 Stiff requests preserve each method's output contract. BDF and native LSODE2
 accept either `sample_count` or `sample_times` and expose native Nordsieck
 samples separately from the accepted-step trajectory. LSODE2 bridge/probe

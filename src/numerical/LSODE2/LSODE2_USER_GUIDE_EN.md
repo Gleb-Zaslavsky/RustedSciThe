@@ -1,5 +1,14 @@
 # LSODE2 in RustedSciThe: user guide
 
+## Retained Native Dense History
+
+Opt in with `Lsode2ProblemConfig::with_dense_history(DenseHistoryConfig::new(max_bytes)?)`
+to retain accepted native Nordsieck segments for arbitrary post-solve queries.
+The positive byte budget bounds retained segment storage; old segments are
+evicted first. `dense_history_ref()` reports the retained interval and memory
+status. The feature is disabled by default and adds no history allocation or
+coefficient copying to that route.
+
 ## Native output sampling
 
 Optional uniform or explicit output points can be configured with

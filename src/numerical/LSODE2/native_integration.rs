@@ -15,6 +15,7 @@ use super::native_step_engine::{
 use super::state::Lsode2DenseOutputError;
 use super::statistics::Lsode2NativeStatistics;
 use crate::numerical::CancellationToken;
+use crate::numerical::interpolation::nordsieck_dense_history::NordsieckDenseHistory;
 use crate::numerical::interpolation::trajectory_sampling::SampleGrid;
 use crate::numerical::ivp_constraints::IvpStateBoundViolation;
 use crate::numerical::ivp_events::{
@@ -62,6 +63,8 @@ pub struct Lsode2NativeIntegrationSummary {
     pub sampled_t_history: Option<Vec<f64>>,
     /// Sampled state rows stored contiguously in row-major order.
     pub sampled_y_history: Option<Vec<f64>>,
+    /// Optional byte-bounded accepted-step polynomials for later native queries.
+    pub dense_history: Option<NordsieckDenseHistory>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -325,6 +328,15 @@ where
             }
         }
     };
+    let mut dense_history = config
+        .dense_history_config
+        .map(|policy| {
+            NordsieckDenseHistory::new(config.t0, config.t_bound, config.values.len(), policy)
+                .map_err(|error| IvpBackendError::GeneratedBackendFailure {
+                    message: format!("invalid LSODE2 dense-history configuration: {error}"),
+                })
+        })
+        .transpose()?;
     if let Some(violation) = callbacks.and_then(PreparedNativeCallbacks::take_state_bound_violation)
     {
         return Ok(Lsode2NativeIntegrationOutcome {
@@ -459,6 +471,10 @@ where
             accepted_t_history.push(state.t);
             accepted_y_history.push(accepted_y.clone());
 
+            if let Some(history) = dense_history.as_mut() {
+                engine.record_last_accepted_dense_segment(history, state.t);
+            }
+
             // Match the other stiff routes: an observed cancellation at an
             // accepted-step boundary takes precedence over event scanning.
             if cancellation.is_some_and(CancellationToken::is_cancelled) {
@@ -484,6 +500,9 @@ where
                     Ok(true) => {
                         terminal_event_occurrence = events.terminal_occurrence().cloned();
                         if let Some(occurrence) = &terminal_event_occurrence {
+                            if let Some(history) = dense_history.as_mut() {
+                                history.truncate_last_segment(occurrence.time);
+                            }
                             accepted_t_history.pop();
                             accepted_y_history.pop();
                             accepted_t_history.push(occurrence.time);
@@ -637,6 +656,7 @@ where
                 accepted_y_history,
                 sampled_t_history,
                 sampled_y_history,
+                dense_history,
             })
         }
         (None, None) => None,

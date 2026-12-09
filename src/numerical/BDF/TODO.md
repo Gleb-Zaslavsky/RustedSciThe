@@ -1,5 +1,14 @@
 # BDF: Audit and Refactoring Plan
 
+## Bounded Post-Solve Dense History (implemented, 2026-12-09)
+
+- [x] Add opt-in byte-bounded retention of accepted BDF product-form segments;
+  default options allocate/copy no history data.
+- [x] Expose typed post-solve sampling and retained-range/eviction metadata;
+  reject queries outside the interval still held after budget eviction.
+- [x] Cover restart/lifecycle, disabled-path behavior, native accuracy and
+  Python/StiffAPI propagation. See the user guide for the contract.
+
 ## Uniform/Explicit Output Sampling (implemented, 2026-12-09)
 
 - [x] Add an opt-in standalone BDF sampled-solve API that accepts either a
@@ -19,8 +28,10 @@
   unchanged RHS/Jacobian counters, interval validation, backward integration,
   terminal events and early-stop prefix.
 - [x] Document that this is native BDF dense output, not post-solve
-  interpolation over retained nodes. Post-solve resampling would require a
-  separate opt-in dense-history policy and storage review.
+  interpolation over retained nodes. A shared explicit trajectory normalizer
+  now supports linear interpolation over the ordinary accepted-node result;
+  arbitrary later native-order queries still require a separate opt-in
+  dense-history policy and storage review.
 
 ## IVP Events and Transactional Segments (implemented, 2026-12-08)
 

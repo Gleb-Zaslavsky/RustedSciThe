@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use nalgebra::DVector;
 use pyo3::prelude::*;
-use pyo3::types::PyAny;
+use pyo3::types::{PyAny, PyDict};
 use std::path::PathBuf;
 
 use rustedscithe_core::numerical::LSODE2::{
@@ -22,6 +22,7 @@ use rustedscithe_core::numerical::LSODE2::{
     Lsode2ProblemConfig, Lsode2ResidualJacobianSource, Lsode2Solver, Lsode2SymbolicAssemblyBackend,
     Lsode2SymbolicExecutionMode,
 };
+use rustedscithe_core::numerical::interpolation::nordsieck_dense_history::DenseHistoryConfig;
 use rustedscithe_core::symbolic::codegen::codegen_aot_driver::AotCodegenBackend;
 use rustedscithe_core::symbolic::codegen::codegen_aot_lifecycle::AotFailureKind;
 use rustedscithe_core::symbolic::codegen::rust_backend::codegen_aot_build::AotBuildProfile;
@@ -964,7 +965,7 @@ impl Lsode2PythonSolver {
     /// Optional callback arguments provide a residual and, when available, an
     /// analytical Jacobian; omit the Jacobian to use the native fallback.
     #[new]
-    #[pyo3(signature=(expressions, state_variables, time_variable, y0, t0, t_end, max_step, rtol=1e-6, atol=1e-8, options=None, method="bdf", band_lower=None, band_upper=None, parameters=None, parameter_values=None, residual_callback=None, jacobian_callback=None, substitutions=None, sample_count=None, sample_times=None))]
+    #[pyo3(signature=(expressions, state_variables, time_variable, y0, t0, t_end, max_step, rtol=1e-6, atol=1e-8, options=None, method="bdf", band_lower=None, band_upper=None, parameters=None, parameter_values=None, residual_callback=None, jacobian_callback=None, substitutions=None, sample_count=None, sample_times=None, dense_history_max_bytes=None))]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         expressions: Vec<PyExpr>,
@@ -987,6 +988,7 @@ impl Lsode2PythonSolver {
         substitutions: Option<HashMap<String, PyExpr>>,
         sample_count: Option<usize>,
         sample_times: Option<Vec<f64>>,
+        dense_history_max_bytes: Option<usize>,
     ) -> PyResult<Self> {
         validate_names(&state_variables, "state_variables")?;
         finite_vector(&y0, "y0")?;
@@ -1174,6 +1176,11 @@ impl Lsode2PythonSolver {
         if let Some((callbacks, _)) = &callback_pair {
             config = config.with_analytical_callback_bundle(callbacks.clone());
         }
+        if let Some(max_bytes) = dense_history_max_bytes {
+            let history_config = DenseHistoryConfig::new(max_bytes)
+                .map_err(|error| InvalidConfigurationError::new_err(error.to_string()))?;
+            config = config.with_dense_history(history_config);
+        }
         let route = format!(
             "{}:{}:{}",
             options.frontend(),
@@ -1325,6 +1332,24 @@ impl Lsode2PythonSolver {
             self.last_state = solution.final_state();
             Ok(solution)
         })
+    }
+
+    /// Evaluate bounded native dense history after solve when
+    /// `dense_history_max_bytes` was supplied to the constructor.
+    pub fn sample_dense_history_at(&self, times: Vec<f64>) -> PyResult<Vec<Vec<f64>>> {
+        let states = self
+            .solver
+            .sample_dense_history_at(&times)
+            .map_err(map_lsode2_sampling_error)?;
+        Ok(states
+            .row_iter()
+            .map(|row| row.iter().copied().collect())
+            .collect())
+    }
+
+    /// Describe retained-history coverage and memory use.
+    pub fn dense_history_info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        crate::dense_history::history_info(py, self.solver.dense_history_ref())
     }
 
     /// Starts a fresh solve from `y0` on the configured interval, retaining

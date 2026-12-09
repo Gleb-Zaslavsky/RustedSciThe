@@ -16,6 +16,7 @@ mod bvp_damp;
 mod cancellation;
 mod contract;
 mod data_processing;
+mod dense_history;
 mod errors;
 mod expr;
 mod gavin;
@@ -35,6 +36,7 @@ mod symbolic_arrays;
 mod system;
 mod task;
 mod telemetry;
+mod trajectory_normalization;
 mod tridiagonal;
 mod universal_fitting;
 mod varpro;
@@ -139,6 +141,7 @@ fn _native(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyIvpEventOptions>()?;
     module.add_class::<PyIvpEventOccurrence>()?;
     module.add_class::<PyCancellationToken>()?;
+    module.add_class::<trajectory_normalization::PyTrajectoryNormalizationResult>()?;
     module.add_class::<LambdifiedExpr>()?;
     module.add_class::<Lsode2PythonSolver>()?;
     module.add_class::<Lsode2Solution>()?;
@@ -176,6 +179,10 @@ fn _native(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(symbols, module)?)?;
     module.add_function(wrap_pyfunction!(indexed_symbols, module)?)?;
     module.add_function(wrap_pyfunction!(constant, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        trajectory_normalization::normalize_trajectory_py,
+        module
+    )?)?;
     crate::data_processing::register(module)?;
     module.add_function(wrap_pyfunction!(capabilities, module)?)?;
     module.add_function(wrap_pyfunction!(superlu_feature_enabled, module)?)?;

@@ -1467,6 +1467,63 @@ fn stiff_api_bdf_request_preserves_native_sample_grid_configuration() {
 }
 
 #[test]
+fn stiff_api_exposes_bounded_post_solve_dense_history_for_bdf_and_lsode2() {
+    use crate::numerical::interpolation::nordsieck_dense_history::DenseHistoryConfig;
+
+    let bdf_options = BdfSolverOptions::for_bdf(
+        vec![Expr::parse_expression("-y")],
+        vec!["y".to_owned()],
+        "t".to_owned(),
+        0.0,
+        DVector::from_element(1, 1.0),
+        0.5,
+        0.05,
+        1e-9,
+        1e-11,
+        None,
+        false,
+        None,
+    )
+    .with_dense_history(DenseHistoryConfig::new(1 << 20).unwrap());
+    let mut bdf = StiffSolverRequest::Bdf {
+        options: bdf_options,
+    }
+    .prepare(None)
+    .unwrap();
+    bdf.try_solve().unwrap();
+    let times = [0.0, 0.19, 0.5];
+    let values = bdf.sample_dense_history_at(&times).unwrap();
+    for (row, time) in times.into_iter().enumerate() {
+        assert!((values[(row, 0)] - (-time).exp()).abs() < 2e-6);
+    }
+
+    let config = Lsode2ProblemConfig::new(
+        vec![Expr::parse_expression("-y")],
+        vec!["y".into()],
+        "t".into(),
+        0.0,
+        DVector::from_element(1, 1.0),
+        0.5,
+        0.05,
+        1e-9,
+        1e-11,
+    )
+    .with_faithful_bdf_solve(4096, 4096)
+    .with_dense_history(DenseHistoryConfig::new(1 << 20).unwrap());
+    let mut lsode2 = StiffSolverRequest::Lsode2 {
+        config,
+        logging_level: None,
+    }
+    .prepare(None)
+    .unwrap();
+    lsode2.try_solve().unwrap();
+    let values = lsode2.sample_dense_history_at(&times).unwrap();
+    for (row, time) in times.into_iter().enumerate() {
+        assert!((values[(row, 0)] - (-time).exp()).abs() < 5e-6);
+    }
+}
+
+#[test]
 fn stiff_substitution_errors_are_typed_configuration_failures() {
     let options = BdfSolverOptions::for_bdf(
         vec![Expr::parse_expression("alias*y")],

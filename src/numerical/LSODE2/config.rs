@@ -1,4 +1,5 @@
 use super::algorithm::Lsode2ControllerConfig;
+use crate::numerical::interpolation::nordsieck_dense_history::DenseHistoryConfig;
 use crate::numerical::interpolation::trajectory_sampling::SampleGrid;
 use crate::symbolic::codegen::codegen_aot_driver::AotCodegenBackend;
 use crate::symbolic::codegen::codegen_runtime_api::{
@@ -895,6 +896,8 @@ pub struct Lsode2ProblemConfig {
     /// Optional accepted-step Nordsieck output samples. Sampling is opt-in and
     /// does not alter the native accepted-step trajectory.
     pub sample_grid: Option<SampleGrid>,
+    /// Optional byte-bounded retention for post-solve native dense queries.
+    pub dense_history_config: Option<DenseHistoryConfig>,
 }
 
 impl Lsode2ProblemConfig {
@@ -962,11 +965,18 @@ impl Lsode2ProblemConfig {
             lambdify_execution_policy: IvpLambdifyExecutionPolicy::default(),
             telemetry: IvpTelemetry::disabled(),
             sample_grid: None,
+            dense_history_config: None,
         }
     }
 
     pub fn with_sample_grid(mut self, grid: SampleGrid) -> Self {
         self.sample_grid = Some(grid);
+        self
+    }
+
+    /// Opt in to bounded post-solve native dense queries. Off by default.
+    pub fn with_dense_history(mut self, config: DenseHistoryConfig) -> Self {
+        self.dense_history_config = Some(config);
         self
     }
 

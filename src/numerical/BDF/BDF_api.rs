@@ -150,6 +150,9 @@ extern crate nalgebra as na;
 use crate::Utils::plots::plots_ref;
 use crate::numerical::BDF::common::NumberOrVec;
 use crate::numerical::CancellationToken;
+use crate::numerical::interpolation::nordsieck_dense_history::{
+    DenseHistoryConfig, DenseHistoryError, NordsieckDenseHistory,
+};
 use crate::numerical::interpolation::trajectory_sampling::SampleGrid;
 use crate::numerical::ivp_constraints::{IvpStateBoundViolation, IvpStateBounds};
 use crate::numerical::ivp_events::{
@@ -366,6 +369,7 @@ pub enum BdfSolveError {
     EventEvaluation(IvpEventEvaluationError),
     EventScan(IvpEventScanError<BdfDenseOutputError>),
     Sampling(BdfSamplingError),
+    DenseHistory(DenseHistoryError),
     TerminalEventRequiresFreshRestart,
 }
 
@@ -394,6 +398,7 @@ impl std::fmt::Display for BdfSolveError {
             Self::EventEvaluation(error) => write!(f, "BDF event evaluation failed: {error}"),
             Self::EventScan(error) => write!(f, "BDF accepted-step event scan failed: {error}"),
             Self::Sampling(error) => write!(f, "BDF sampled output failed: {error}"),
+            Self::DenseHistory(error) => write!(f, "BDF dense-history retention failed: {error}"),
             Self::TerminalEventRequiresFreshRestart => f.write_str(
                 "BDF stopped at an interior terminal event; start a fresh solve from the event state instead of continuing native history",
             ),
@@ -417,6 +422,7 @@ impl std::error::Error for BdfSolveError {
             Self::EventEvaluation(error) => Some(error),
             Self::EventScan(error) => Some(error),
             Self::Sampling(error) => Some(error),
+            Self::DenseHistory(error) => Some(error),
         }
     }
 }
@@ -508,6 +514,8 @@ pub struct BdfSolverOptions {
     pub logging_level: SolverLogLevel,
     /// Optional output times evaluated by BDF's native Nordsieck extension.
     pub sample_grid: Option<SampleGrid>,
+    /// Optional byte-bounded retention of native dense polynomials.
+    pub dense_history_config: Option<DenseHistoryConfig>,
 }
 
 impl BdfSolverOptions {
@@ -602,6 +610,7 @@ impl BdfSolverOptions {
             max_steps: 1_000_000,
             logging_level: SolverLogLevel::Off,
             sample_grid: None,
+            dense_history_config: None,
         }
     }
 
@@ -618,6 +627,12 @@ impl BdfSolverOptions {
         }
         self.sample_grid = Some(grid);
         Ok(self)
+    }
+
+    /// Opt in to bounded post-solve native dense queries. Off by default.
+    pub fn with_dense_history(mut self, config: DenseHistoryConfig) -> Self {
+        self.dense_history_config = Some(config);
+        self
     }
 
     /// Applies one explicit generated-backend config.
@@ -801,6 +816,8 @@ pub struct ODEsolver {
     /// Optional samples evaluated from the accepted-step Nordsieck extension.
     sample_grid: Option<SampleGrid>,
     sampled_result: Option<(DVector<f64>, DMatrix<f64>)>,
+    dense_history_config: Option<DenseHistoryConfig>,
+    dense_history: Option<NordsieckDenseHistory>,
     /// Optional stop conditions: variable_name → target_value
     stop_condition: Option<Vec<(usize, f64)>>,
     /// Optional symbolic equation parameters used by `f(t, y, p)`.
@@ -988,6 +1005,8 @@ impl ODEsolver {
             y_result: DMatrix::zeros(1, 1),
             sample_grid: None,
             sampled_result: None,
+            dense_history_config: None,
+            dense_history: None,
             stop_condition: None,
             equation_parameters: None,
             equation_parameter_values: None,
@@ -1043,6 +1062,7 @@ impl ODEsolver {
         solver.set_telemetry_mode(options.telemetry_mode);
         solver.set_logging_level(options.logging_level);
         solver.sample_grid = options.sample_grid;
+        solver.dense_history_config = options.dense_history_config;
         solver
     }
 
@@ -1763,6 +1783,7 @@ impl ODEsolver {
     }
 
     fn try_restart_prepared_runtime(&mut self) -> Result<(), BdfSolveError> {
+        self.dense_history = None;
         if self.native_rhs.is_some() {
             self.try_generate_native_numeric()
                 .map_err(BdfSolveError::Configuration)?;
@@ -2223,6 +2244,7 @@ impl ODEsolver {
         self.t_result = DVector::zeros(0);
         self.y_result = DMatrix::zeros(0, self.y0.len());
         self.sampled_result = None;
+        self.dense_history = None;
     }
 
     fn timed_native_jacobian(
@@ -2409,6 +2431,14 @@ impl ODEsolver {
         if self.integration_is_finished() {
             return Ok(());
         }
+        if self.dense_history.is_none()
+            && let Some(config) = self.dense_history_config
+        {
+            self.dense_history = Some(
+                NordsieckDenseHistory::new(self.t0, self.t_bound, self.y0.len(), config)
+                    .map_err(BdfSolveError::DenseHistory)?,
+            );
+        }
         if self.status == BdfStatus::Cancelled {
             self.status = BdfStatus::Running;
         }
@@ -2501,6 +2531,7 @@ impl ODEsolver {
             }
 
             step_calls += 1;
+            let previous_time = self.Solver_instance.t;
             let step_start = self.telemetry_mode.collects_timings().then(Instant::now);
             let step_result = self.try_step();
             if let Some(start) = step_start {
@@ -2509,6 +2540,12 @@ impl ODEsolver {
             if let Err(error) = step_result {
                 failure = Some(BdfSolveError::Step(error));
                 break;
+            }
+            if self.Solver_instance.t != previous_time
+                && let Some(history) = self.dense_history.as_mut()
+            {
+                self.Solver_instance
+                    .record_last_accepted_dense_segment(history);
             }
 
             if cancellation.is_some_and(CancellationToken::is_cancelled) {
@@ -2596,6 +2633,9 @@ impl ODEsolver {
                     .as_ref()
                     .and_then(IvpEventMonitor::terminal_occurrence)
                     .expect("terminal scan must retain its localized occurrence");
+                if let Some(history) = self.dense_history.as_mut() {
+                    history.truncate_last_segment(occurrence.time);
+                }
                 times.push(occurrence.time);
                 states.push(DVector::from_column_slice(&occurrence.state));
                 self.status = BdfStatus::StoppedByEvent;
@@ -2952,6 +2992,22 @@ impl ODEsolver {
             .map(|(times, states)| (times, states))
     }
 
+    /// Returns opt-in retained native dense history, if configured and solved.
+    pub fn dense_history_ref(&self) -> Option<&NordsieckDenseHistory> {
+        self.dense_history.as_ref()
+    }
+
+    /// Evaluates strictly ordered times using retained native BDF polynomials.
+    pub fn sample_dense_history_at(
+        &self,
+        times: &[f64],
+    ) -> Result<DMatrix<f64>, DenseHistoryError> {
+        self.dense_history
+            .as_ref()
+            .ok_or(DenseHistoryError::NoRetainedSegments)?
+            .sample_at(times)
+    }
+
     /// Moves the retained trajectory out of the solver at an explicit
     /// publication boundary, avoiding a full-size clone for transactional
     /// segment owners. A subsequent restart repopulates these buffers.
@@ -3085,6 +3141,51 @@ mod tests {
         for (&time, state) in sample_times.iter().zip(sample_states.column(0).iter()) {
             assert!((*state - time.exp()).abs() < 2e-8, "t={time}, y={state}");
         }
+    }
+
+    #[test]
+    fn bdf_opt_in_dense_history_supports_post_solve_queries_and_disabled_is_empty() {
+        let make_options = || {
+            BdfSolverOptions::for_bdf(
+                vec![Expr::parse_expression("-y")],
+                vec!["y".to_string()],
+                "t".to_string(),
+                0.0,
+                DVector::from_element(1, 1.0),
+                1.0,
+                0.05,
+                1e-9,
+                1e-11,
+                None,
+                false,
+                None,
+            )
+        };
+        let mut disabled = ODEsolver::new_with_options(make_options());
+        disabled.try_solve().unwrap();
+        assert!(disabled.dense_history_ref().is_none());
+
+        let mut retained = ODEsolver::new_with_options(
+            make_options().with_dense_history(DenseHistoryConfig::new(1 << 20).unwrap()),
+        );
+        retained.try_solve().unwrap();
+        let history = retained.dense_history_ref().unwrap();
+        assert!(history.covers_solve_interval());
+        assert!(history.retained_bytes() <= history.max_bytes());
+        let times = [0.0, 0.13, 0.57, 1.0];
+        let states = retained.sample_dense_history_at(&times).unwrap();
+        for (row, time) in times.into_iter().enumerate() {
+            assert!((states[(row, 0)] - (-time).exp()).abs() < 2e-6);
+        }
+
+        let mut too_small_budget = ODEsolver::new_with_options(
+            make_options().with_dense_history(DenseHistoryConfig::new(1).unwrap()),
+        );
+        too_small_budget.try_solve().unwrap();
+        let history = too_small_budget.dense_history_ref().unwrap();
+        assert!(history.recording_stopped());
+        assert_eq!(history.retained_bytes(), 0);
+        assert!(too_small_budget.sample_dense_history_at(&[0.0]).is_err());
     }
 
     #[test]

@@ -16,6 +16,7 @@ use super::step_control::{
     Lsode2StepControlConfig, Lsode2StepControlError, Lsode2StepControlSnapshot,
     Lsode2StepController,
 };
+use crate::numerical::interpolation::nordsieck_dense_history::NordsieckDenseHistory;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Lsode2RuntimeStateError {
@@ -253,6 +254,23 @@ impl Lsode2RuntimeState {
         self.nordsieck
             .evaluate_scaled_offset_into(accepted.order, scaled_offset, output)?;
         Ok(())
+    }
+
+    pub fn record_last_accepted_dense_segment(
+        &self,
+        history: &mut NordsieckDenseHistory,
+        valid_end: f64,
+    ) {
+        let Some(accepted) = self.last_accepted_dense_step else {
+            return;
+        };
+        history.record_nordsieck_step(
+            (accepted.start, valid_end),
+            accepted.end,
+            accepted.scale,
+            accepted.order,
+            self.nordsieck.data(),
+        );
     }
 
     pub fn order(&self) -> usize {

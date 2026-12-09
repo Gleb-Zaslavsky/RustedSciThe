@@ -1,5 +1,14 @@
 # LSODE2 Symbolic Runtime TODO
 
+## Bounded Post-Solve Dense History (implemented, 2026-12-09)
+
+- [x] Add opt-in byte-bounded retention of accepted native Nordsieck segments;
+  disable retention on internal controller probes and by default.
+- [x] Expose typed post-solve sampling and retained-range/eviction metadata;
+  reject queries outside the interval still held after budget eviction.
+- [x] Cover native Adams/BDF lifecycle, disabled-path behavior and
+  Python/StiffAPI propagation. See the user guide for the contract.
+
 ## Uniform/Explicit Output Sampling (implemented, 2026-12-09)
 
 - [x] Expose opt-in sampled output on standalone LSODE2's supported native
@@ -19,8 +28,11 @@
 - [x] Test Adams and BDF native paths and event truncation,
   endpoint/interior samples, invalid grids, backward integration, unsupported
   bridge routes, and parity of trajectory, final state and callback counters.
-- [x] Treat arbitrary post-solve resampling as a distinct future feature that
-  requires explicit dense-history retention and memory-cost analysis.
+- [x] Keep arbitrary post-solve native-order queries distinct from generic
+  point-count normalization. The shared normalizer can linearly interpolate
+  the materialized accepted-node result without retaining Nordsieck history;
+  later native-order queries still require an explicit dense-history policy
+  and memory-cost analysis.
 
 ## IVP Events and Transactional Segments (implemented, 2026-12-08)
 

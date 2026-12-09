@@ -47,6 +47,7 @@ use super::step_cycle::{
 };
 use crate::numerical::BDF::BDF_solver::{BdfJacobian, BdfLinearBackend};
 use crate::numerical::BDF::common::{NumberOrVec, norm, scale_func};
+use crate::numerical::interpolation::nordsieck_dense_history::NordsieckDenseHistory;
 use crate::numerical::ivp_constraints::{IvpStateBoundViolation, IvpStateBounds};
 use crate::somelinalg::banded::storage::Banded;
 use crate::symbolic::ivp_telemetry::{
@@ -504,6 +505,18 @@ impl Lsode2NativeStepEngine {
             Self::Dense(engine) => engine.interpolate_last_accepted_step_into(time, output),
             Self::Sparse(engine) => engine.interpolate_last_accepted_step_into(time, output),
             Self::Banded(engine) => engine.interpolate_last_accepted_step_into(time, output),
+        }
+    }
+
+    pub fn record_last_accepted_dense_segment(
+        &self,
+        history: &mut NordsieckDenseHistory,
+        valid_end: f64,
+    ) {
+        match self {
+            Self::Dense(engine) => engine.record_last_accepted_dense_segment(history, valid_end),
+            Self::Sparse(engine) => engine.record_last_accepted_dense_segment(history, valid_end),
+            Self::Banded(engine) => engine.record_last_accepted_dense_segment(history, valid_end),
         }
     }
 
@@ -1269,6 +1282,17 @@ where
             .cycle()
             .state()
             .interpolate_last_accepted_step_into(time, output)
+    }
+
+    fn record_last_accepted_dense_segment(
+        &self,
+        history: &mut NordsieckDenseHistory,
+        valid_end: f64,
+    ) {
+        self.driver
+            .cycle()
+            .state()
+            .record_last_accepted_dense_segment(history, valid_end);
     }
 
     fn clamp_step_to_t_bound(&mut self, t_bound: f64) -> Result<(), IvpBackendError> {

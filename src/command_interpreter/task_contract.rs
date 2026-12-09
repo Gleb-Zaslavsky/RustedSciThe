@@ -3757,6 +3757,13 @@ fn classify_bdf_error(
             None,
             json!({"reason": error.to_string()}),
         ),
+        DenseHistory(error) => error_class(
+            "ivp.bdf.dense_history.failed",
+            "bdf_dense_history_error",
+            "output_sampling",
+            None,
+            json!({"reason": error.to_string()}),
+        ),
         MaxStepsExceeded { max_steps } => error_class(
             "ivp.bdf.step_budget_exhausted",
             "bdf_max_steps_exceeded",

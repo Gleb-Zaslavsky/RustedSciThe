@@ -1,5 +1,14 @@
 # StiffAPI: A Unified Facade for Stiff IVPs
 
+## Opt-In Post-Solve Dense History
+
+BDF and native LSODE2 requests can retain accepted-step polynomial segments
+under an explicit positive byte budget via `DenseHistoryConfig`. Query with
+`PreparedStiffSolver::sample_dense_history_at`; inspect actual coverage and
+memory/eviction status with `dense_history_ref()`. If older segments were
+evicted, sampling outside the retained interval returns a typed error. No
+history is allocated or copied unless explicitly configured.
+
 StiffAPI lets an application select a production solver and its settings once,
 then prepare and run it without maintaining its own dispatch `match` across
 BDF, Radau, Backward Euler and LSODE2. Numerical algorithms, symbolic

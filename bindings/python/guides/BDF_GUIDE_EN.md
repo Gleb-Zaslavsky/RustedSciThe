@@ -1,5 +1,26 @@
 # BDF Guide for Python
 
+## Retained Native Dense History
+
+`BdfSolver` and `BdfCallbackSolver` accept an optional `dense_history_max_bytes`
+constructor argument. It retains accepted BDF product-form polynomials for
+post-solve queries:
+
+```python
+solver = BdfSolver(..., dense_history_max_bytes=64 * 1024 * 1024)
+solution = solver.solve()
+states = solver.sample_dense_history_at([0.0, 0.25, 0.5, 1.0])
+history = solver.dense_history_info()
+```
+
+The returned list has one state row for each requested time. The budget is
+finite and positive; when omitted, no dense-history allocation or coefficient
+copying occurs. If the budget cannot retain the full solve, the solver keeps a
+rolling recent interval and rejects queries outside that retained interval.
+`dense_history_info()` reports its bounds, retained bytes, evictions, and
+whether the complete solve interval is still available.
+This is separate from `sample_count`/`sample_times`, which sample during solve.
+
 The Python BDF adapter follows the crate's deliberate dense-solver scope. It
 does not expose Sparse or Banded storage: for those IVP layouts, use LSODE2.
 The BDF numerical core is Rust; this document translates the native BDF guide

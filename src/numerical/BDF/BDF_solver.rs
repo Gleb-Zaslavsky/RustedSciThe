@@ -100,6 +100,7 @@ extern crate sprs;
 
 use na::{DMatrix, DVector, Dyn, LU};
 
+use crate::numerical::interpolation::nordsieck_dense_history::NordsieckDenseHistory;
 use crate::numerical::ivp_constraints::{
     IvpStateBoundViolation, IvpStateBounds, IvpStateBoundsConfigError,
 };
@@ -1526,6 +1527,20 @@ impl BDF {
         self.t_old
             .filter(|&previous| previous != self.t)
             .map(|previous| (previous, self.t))
+    }
+
+    /// Copies the accepted BDF polynomial only when an owning solver explicitly
+    /// requests bounded dense-history retention.
+    pub fn record_last_accepted_dense_segment(&self, history: &mut NordsieckDenseHistory) {
+        if let Some(interval) = self.last_accepted_step_interval() {
+            history.record_bdf_step(
+                interval,
+                self.t,
+                self.h_abs * self.direction,
+                self.order,
+                &self.D,
+            );
+        }
     }
 
     /// Evaluates SciPy-compatible Nordsieck dense output for the last accepted

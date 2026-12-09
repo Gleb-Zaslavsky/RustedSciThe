@@ -35,6 +35,9 @@ use crate::numerical::BDF::BDF_api::{
     BdfCancelledSnapshot, BdfSolveError, BdfSolverOptions, ODEsolver as BdfOdeSolver,
 };
 use crate::numerical::CancellationToken;
+use crate::numerical::interpolation::nordsieck_dense_history::{
+    DenseHistoryError, NordsieckDenseHistory,
+};
 use crate::numerical::interpolation::trajectory_sampling::{SampleGrid, SampleGridError};
 use crate::numerical::ivp_constraints::{
     IvpStateBoundViolation, IvpStateBounds, IvpStateBoundsConfigError,
@@ -143,6 +146,7 @@ pub enum Lsode2SamplingError {
     UnsupportedExecutionRoute,
     MustBeConfiguredBeforePreparation,
     DenseOutput(super::state::Lsode2DenseOutputError),
+    DenseHistory(DenseHistoryError),
     SampleBufferSizeOverflow {
         times: usize,
         variables: usize,
@@ -175,6 +179,9 @@ impl fmt::Display for Lsode2SamplingError {
             Self::DenseOutput(error) => {
                 write!(formatter, "LSODE2 sample dense output failed: {error}")
             }
+            Self::DenseHistory(error) => {
+                write!(formatter, "LSODE2 retained dense history failed: {error}")
+            }
             Self::SampleBufferSizeOverflow { times, variables } => write!(
                 formatter,
                 "LSODE2 sampled output size overflows for {times} times and {variables} variables",
@@ -196,6 +203,7 @@ impl std::error::Error for Lsode2SamplingError {
         match self {
             Self::Grid(error) => Some(error),
             Self::DenseOutput(error) => Some(error),
+            Self::DenseHistory(error) => Some(error),
             _ => None,
         }
     }
@@ -481,6 +489,16 @@ impl Lsode2Solver {
                 ));
             }
         }
+        if config.dense_history_config.is_some()
+            && !matches!(
+                config.native_execution,
+                Lsode2NativeExecutionConfig::NativeSolve { .. }
+            )
+        {
+            return Err(Lsode2Error::Sampling(
+                Lsode2SamplingError::UnsupportedExecutionRoute,
+            ));
+        }
         let resolved_plan = config.resolve_plan();
         let sample_grid = config.sample_grid.clone();
 
@@ -663,6 +681,26 @@ impl Lsode2Solver {
         self.sampled_result
             .as_ref()
             .map(|(times, states)| (times, states))
+    }
+
+    /// Borrow the bounded native dense history retained for the last solve.
+    pub fn dense_history_ref(&self) -> Option<&NordsieckDenseHistory> {
+        self.native_integration_solve
+            .as_ref()
+            .and_then(|summary| summary.dense_history.as_ref())
+    }
+
+    /// Evaluate arbitrary ordered times covered by the retained native history.
+    pub fn sample_dense_history_at(
+        &self,
+        times: &[f64],
+    ) -> Result<DMatrix<f64>, Lsode2SamplingError> {
+        self.dense_history_ref()
+            .ok_or(Lsode2SamplingError::DenseHistory(
+                DenseHistoryError::NoRetainedSegments,
+            ))?
+            .sample_at(times)
+            .map_err(Lsode2SamplingError::DenseHistory)
     }
 
     pub fn supports_event_monitor(&self) -> bool {
@@ -1477,12 +1515,19 @@ impl Lsode2Solver {
         let events = include_events
             .then_some(&mut self.events)
             .and_then(Option::as_mut);
+        let mut probe_config = None;
+        if !include_events && self.config.dense_history_config.is_some() {
+            let mut probe = self.config.clone();
+            probe.dense_history_config = None;
+            probe_config = Some(probe);
+        }
+        let integration_config = probe_config.as_ref().unwrap_or(&self.config);
         let outcome = if lsoda_probe_flow_enabled
             && record_decision
             && method_override.is_none()
             && self.config.controller.mode == Lsode2ControllerMode::AutomaticAdamsBdf
         {
-            let config = &self.config;
+            let config = integration_config;
             let algorithm = &mut self.algorithm;
             let native_statistics = &mut self.native_statistics;
             let last_native_switch_telemetry = &mut self.last_native_switch_telemetry;
@@ -1545,7 +1590,7 @@ impl Lsode2Solver {
         } else {
             let callbacks = self.native_callbacks.as_ref();
             run_native_integration_for_method_with_policy_optional_callbacks_events_and_samples(
-                &self.config,
+                integration_config,
                 limits,
                 method,
                 callbacks,

@@ -6,6 +6,7 @@ from ._native import StiffSolverRequest as StiffSolverRequest
 from ._native import PreparedStiffSolver as PreparedStiffSolver
 from ._native import StiffSegmentSession as StiffSegmentSession
 from ._native import StiffPostprocessPlan as StiffPostprocessPlan
+from ._native import TrajectoryNormalizationResult as TrajectoryNormalizationResult
 from ._native import IvpEvent as IvpEvent
 from ._native import IvpEventOptions as IvpEventOptions
 from ._native import IvpEventOccurrence as IvpEventOccurrence
@@ -76,5 +77,6 @@ __all__ = [
     "fit_quality", "lowess_fit", "lowess_smooth", "savgol_filter", "spline_resample",
     "BSplineInterpolator", "LowessResult",
     "LeastSquaresBSpline", "least_squares_bspline",
+    "TrajectoryNormalizationResult", "normalize_trajectory",
 ]
 

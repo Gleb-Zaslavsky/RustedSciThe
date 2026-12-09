@@ -32,6 +32,7 @@ use rustedscithe_core::numerical::StiffAPI::{
     StiffRestartError, StiffSegmentAttemptReport, StiffSegmentSession, StiffSolveError,
     StiffSolveOutcome, StiffSolverKind, StiffSolverRequest, StiffTelemetrySnapshot,
 };
+use rustedscithe_core::numerical::interpolation::nordsieck_dense_history::DenseHistoryConfig;
 use rustedscithe_core::numerical::logging::SolverLogLevel;
 use rustedscithe_core::symbolic::symbolic_engine::Expr;
 
@@ -152,7 +153,7 @@ impl PyStiffSolverRequest {
     /// Build a native BDF request. Its full route and numerical settings are
     /// represented by `SolverOptions` plus the BDF-specific arguments here.
     #[staticmethod]
-    #[pyo3(signature=(expressions, state_variables, time_variable, y0, t0, t_end, max_step, rtol=1e-6, atol=1e-8, options=None, parameters=None, parameter_values=None, first_step=None, max_bdf_order=5, max_steps=1_000_000, sample_count=None, sample_times=None))]
+    #[pyo3(signature=(expressions, state_variables, time_variable, y0, t0, t_end, max_step, rtol=1e-6, atol=1e-8, options=None, parameters=None, parameter_values=None, first_step=None, max_bdf_order=5, max_steps=1_000_000, sample_count=None, sample_times=None, dense_history_max_bytes=None))]
     #[allow(clippy::too_many_arguments)]
     fn bdf(
         expressions: Vec<PyExpr>,
@@ -172,6 +173,7 @@ impl PyStiffSolverRequest {
         max_steps: usize,
         sample_count: Option<usize>,
         sample_times: Option<Vec<f64>>,
+        dense_history_max_bytes: Option<usize>,
     ) -> PyResult<Self> {
         if expressions.is_empty() || expressions.len() != state_variables.len() {
             return Err(InvalidConfigurationError::new_err(
@@ -237,6 +239,11 @@ impl PyStiffSolverRequest {
         .with_lambdify_execution_policy(execution_policy)
         .with_telemetry_mode(telemetry)
         .with_logging_level(logging);
+        if let Some(max_bytes) = dense_history_max_bytes {
+            let history_config = DenseHistoryConfig::new(max_bytes)
+                .map_err(|error| InvalidConfigurationError::new_err(error.to_string()))?;
+            config = config.with_dense_history(history_config);
+        }
         let sample_grid = crate::bdf::bdf_sample_grid(t0, t_end, sample_count, sample_times)?;
         if let Some(grid) = sample_grid {
             config = config
@@ -615,7 +622,7 @@ impl PyStiffSolverRequest {
     /// Build an LSODE2 request with independently selectable controller and
     /// native/Bridge execution policies.
     #[staticmethod]
-    #[pyo3(signature=(expressions, state_variables, time_variable, y0, t0, t_end, max_step, rtol=1e-6, atol=1e-8, options=None, method="bdf", parameters=None, parameter_values=None, native_execution="native", max_step_attempts=200_000, max_accepted_steps=200_000, first_step=None, residual_callback=None, jacobian_callback=None, sample_count=None, sample_times=None))]
+    #[pyo3(signature=(expressions, state_variables, time_variable, y0, t0, t_end, max_step, rtol=1e-6, atol=1e-8, options=None, method="bdf", parameters=None, parameter_values=None, native_execution="native", max_step_attempts=200_000, max_accepted_steps=200_000, first_step=None, residual_callback=None, jacobian_callback=None, sample_count=None, sample_times=None, dense_history_max_bytes=None))]
     #[allow(clippy::too_many_arguments)]
     fn lsode2(
         expressions: Vec<PyExpr>,
@@ -639,6 +646,7 @@ impl PyStiffSolverRequest {
         jacobian_callback: Option<Py<PyAny>>,
         sample_count: Option<usize>,
         sample_times: Option<Vec<f64>>,
+        dense_history_max_bytes: Option<usize>,
     ) -> PyResult<Self> {
         crate::lsode2::validate_names(&state_variables, "state_variables")?;
         crate::lsode2::finite_vector(&y0, "y0")?;
@@ -824,6 +832,11 @@ impl PyStiffSolverRequest {
         }
         if let Some(grid) = crate::bdf::bdf_sample_grid(t0, t_end, sample_count, sample_times)? {
             config = config.with_sample_grid(grid);
+        }
+        if let Some(max_bytes) = dense_history_max_bytes {
+            let history_config = DenseHistoryConfig::new(max_bytes)
+                .map_err(|error| InvalidConfigurationError::new_err(error.to_string()))?;
+            config = config.with_dense_history(history_config);
         }
         let callback_route = callback_pair.as_ref().map(|_| {
             format!(
@@ -1414,6 +1427,24 @@ impl PyPreparedStiffSolver {
             }
             stiff_outcome_to_python(py, &self.inner, outcome)
         })
+    }
+
+    /// Evaluate retained native BDF/LSODE2 history at arbitrary ordered
+    /// times. Configure `dense_history_max_bytes` in the matching factory.
+    fn sample_dense_history_at(&self, times: Vec<f64>) -> PyResult<Vec<Vec<f64>>> {
+        let states = self
+            .inner
+            .sample_dense_history_at(&times)
+            .map_err(|error| InvalidConfigurationError::new_err(error.to_string()))?;
+        Ok(states
+            .row_iter()
+            .map(|row| row.iter().copied().collect())
+            .collect())
+    }
+
+    /// Describe opt-in retained native-history coverage and memory use.
+    fn dense_history_info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        crate::dense_history::history_info(py, self.inner.dense_history_ref())
     }
 
     /// Execute one solve and return its outcome together with opt-in native
@@ -2432,6 +2463,14 @@ fn map_trajectory_error(error: StiffPostprocessError) -> PyErr {
             "radau",
             "stiff_api:radau_sampling",
             "RadauSampling",
+        ),
+        StiffPostprocessError::DenseHistory(error) => (
+            InvalidConfigurationError::new_err(format!(
+                "native dense-history sampling failed: {error}"
+            )),
+            "stiff_api",
+            "stiff_api:dense_history",
+            "DenseHistory",
         ),
         StiffPostprocessError::InvalidDataset(error) => (
             InvalidConfigurationError::new_err(format!(

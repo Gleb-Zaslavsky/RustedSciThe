@@ -2222,6 +2222,45 @@ fn lsode2_native_sampling_uses_nordsieck_and_preserves_native_trajectory() {
 }
 
 #[test]
+fn lsode2_opt_in_dense_history_answers_post_solve_queries_with_bounded_storage() {
+    use crate::numerical::interpolation::nordsieck_dense_history::DenseHistoryConfig;
+
+    let mut disabled =
+        Lsode2Solver::new(exponential_decay_config().with_faithful_bdf_solve(4096, 4096)).unwrap();
+    disabled.solve().unwrap();
+    assert!(disabled.dense_history_ref().is_none());
+
+    let mut retained = Lsode2Solver::new(
+        exponential_decay_config()
+            .with_faithful_bdf_solve(4096, 4096)
+            .with_dense_history(DenseHistoryConfig::new(1 << 20).unwrap()),
+    )
+    .unwrap();
+    retained.solve().unwrap();
+    let history = retained.dense_history_ref().unwrap();
+    assert!(history.covers_solve_interval());
+    assert!(history.retained_bytes() <= history.max_bytes());
+
+    let times = [0.0, 0.17, 0.61, 1.0];
+    let states = retained.sample_dense_history_at(&times).unwrap();
+    for (row, time) in times.into_iter().enumerate() {
+        assert!((states[(row, 0)] - (-time).exp()).abs() < 5e-6);
+    }
+
+    let mut too_small_budget = Lsode2Solver::new(
+        exponential_decay_config()
+            .with_faithful_bdf_solve(4096, 4096)
+            .with_dense_history(DenseHistoryConfig::new(1).unwrap()),
+    )
+    .unwrap();
+    too_small_budget.solve().unwrap();
+    let history = too_small_budget.dense_history_ref().unwrap();
+    assert!(history.recording_stopped());
+    assert_eq!(history.retained_bytes(), 0);
+    assert!(too_small_budget.sample_dense_history_at(&[0.0]).is_err());
+}
+
+#[test]
 fn lsode2_native_sampling_truncates_at_terminal_event_and_rejects_bridge_route() {
     use crate::numerical::LSODE2::solver::Lsode2SamplingError;
     use crate::numerical::interpolation::trajectory_sampling::SampleGrid;

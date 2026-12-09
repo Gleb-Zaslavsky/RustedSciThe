@@ -1,5 +1,13 @@
 # StiffAPI: Full-Fidelity Stiff IVP Facade
 
+## Bounded Post-Solve Native Dense History (implemented, 2026-12-09)
+
+- [x] Forward an explicit byte-budgeted history policy for BDF and native
+  LSODE2 while preserving their native solver/result types.
+- [x] Expose post-solve query and inspectable retained-range/eviction metadata;
+  unsupported routes return typed errors rather than synthesized interpolation.
+- [x] Cover Rust and Python request paths, including accuracy and bounded bytes.
+
 ## Cross-Solver Sampled Trajectory Output (implemented, 2026-12-09)
 
 - [x] Use the shared `SampleGrid` contract for uniform count or explicit,
@@ -27,7 +35,11 @@
   explicit post-solve operation over retained nodes.
 - [x] Keep post-solve interpolation distinct from native dense sampling.
   BDF/LSODE2 do not retain all step polynomials solely for arbitrary later
-  queries; no hidden dense-history storage was introduced.
+  queries; no hidden dense-history storage was introduced. The shared
+  `interpolation::trajectory_normalization` API can explicitly normalize the
+  materialized accepted-node trajectory with linear upsampling or
+  source-point downsampling, but this is intentionally not an arbitrary
+  high-order post-solve query API.
 
 > Status note (2026-12-08): the KiThe events/bounds/transactional-segment
 > deliverable is complete for Rust StiffAPI, IVP TaskDocument and Python

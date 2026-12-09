@@ -2610,7 +2610,7 @@ def test_bdf_native_sampling_is_opt_in_and_available_for_symbolic_and_callback_r
     assert callback.sampled_times() == [0.0, 0.2, 0.5]
     assert callback.sampled_states()[-1][0] == pytest.approx(math.exp(-0.5), rel=2e-5)
 
-    with pytest.raises(InvalidConfigurationError, match="mutually exclusive"):
+    with pytest.raises(InvalidConfigurationError, match="sample_count and sample_times are mutually exclusive"):
         BdfSolver(
             [-y], ["y"], "t", [1.0], 0.0, 0.5, 0.1,
             sample_count=5, sample_times=[0.0, 0.5],
@@ -2712,7 +2712,7 @@ def test_radau_standalone_sampled_output_accepts_uniform_and_explicit_grids():
     assert explicit_times.tolist() == pytest.approx([0.0, 0.07, 0.2])
     assert explicit_values.shape == (3, 1)
 
-    with pytest.raises(InvalidConfigurationError, match="mutually exclusive"):
+    with pytest.raises(InvalidConfigurationError, match="provide either sample_times or sample_count"):
         RadauSolver(
             [-y], ["y"], "t", 0.0, 0.2, 0.1,
             output="sampled", sample_count=5, sample_times=[0.0, 0.2],
@@ -2736,6 +2736,60 @@ def test_backward_euler_solution_resamples_uniform_and_explicit_times():
     assert states.shape == (3, 1)
     with pytest.raises(InvalidConfigurationError, match="TimeOutsideInterval"):
         solution.resample_at([-0.1, 0.2])
+
+
+def test_generic_trajectory_normalizer_interpolates_and_reduces_curvature_aware():
+    from rustedscithe import normalize_trajectory
+
+    source_times = np.arange(9, dtype=np.float64)
+    source_states = np.zeros((9, 2), dtype=np.float64)
+    source_states[:, 0] = 2.0 * source_times + 1.0
+    source_states[2, 1] = 10.0
+    original = source_states.copy()
+
+    interpolated = normalize_trajectory(
+        source_times, source_states, target_count=17,
+    )
+    assert interpolated.operation == "linear_interpolation"
+    assert interpolated.states_array().shape == (17, 2)
+    assert interpolated.times_array()[0] == 0.0
+    assert interpolated.times_array()[-1] == 8.0
+    np.testing.assert_allclose(interpolated.states_array()[:, 0], 2.0 * interpolated.times_array() + 1.0)
+
+    uniform = normalize_trajectory(
+        source_times, source_states, target_count=3, downsample="uniform",
+    )
+    curvature = normalize_trajectory(
+        source_times, source_states, target_count=3, downsample="curvature",
+    )
+    gradient = normalize_trajectory(
+        source_times, source_states, target_count=3, downsample="gradient_aware",
+    )
+    assert uniform.operation == "uniform_point_selection"
+    assert curvature.operation == "curvature_point_selection"
+    assert gradient.operation == "gradient_aware_point_selection"
+    assert uniform.times() == [0.0, 4.0, 8.0]
+    assert curvature.times() == [0.0, 2.0, 8.0]
+    assert gradient.times() == [0.0, 2.0, 8.0]
+    assert curvature.states()[1][1] == 10.0
+    np.testing.assert_array_equal(source_states, original)
+
+
+def test_generic_trajectory_normalizer_rejects_malformed_input():
+    from rustedscithe import normalize_trajectory
+
+    with pytest.raises(InvalidConfigurationError, match="strictly monotone"):
+        normalize_trajectory(np.array([0.0, 0.0]), np.ones((2, 1)), 4)
+    with pytest.raises(InvalidConfigurationError, match="not finite"):
+        normalize_trajectory(np.array([0.0, 1.0]), np.array([[1.0], [np.nan]]), 4)
+    with pytest.raises(InvalidConfigurationError, match="target count"):
+        normalize_trajectory(np.array([0.0, 1.0]), np.ones((2, 1)), 1)
+    with pytest.raises(InvalidConfigurationError, match="state rows"):
+        normalize_trajectory(np.array([0.0, 1.0]), np.ones((3, 1)), 4)
+    with pytest.raises(InvalidConfigurationError, match="no state columns"):
+        normalize_trajectory(np.array([0.0, 1.0]), np.empty((2, 0)), 4)
+    with pytest.raises(InvalidConfigurationError, match="gradient_aware"):
+        normalize_trajectory(np.array([0.0, 1.0]), np.ones((2, 1)), 4, downsample="random")
 
 
 def test_radau_callback_solver_supports_analytic_and_fd_jacobians():
@@ -8215,3 +8269,98 @@ def test_stiff_api_postprocess_io_failure_does_not_erase_solved_result(tmp_path)
     times, states = prepared.trajectory_arrays()
     assert times[-1] == pytest.approx(0.1)
     assert states[-1, 0] == pytest.approx(math.exp(-0.1), rel=2e-6)
+
+
+def test_native_bdf_and_lsode2_dense_history_is_opt_in_and_queryable_after_solve():
+    from rustedscithe import BdfSolver, InvalidConfigurationError, Lsode2Solver
+
+    equations = [Expr.parse("-y")]
+    times = [0.0, 0.13, 0.61, 1.0]
+    bdf = BdfSolver(
+        equations,
+        ["y"],
+        "t",
+        [1.0],
+        0.0,
+        1.0,
+        0.05,
+        dense_history_max_bytes=1 << 20,
+    )
+    bdf.solve()
+    bdf_info = bdf.dense_history_info()
+    assert bdf_info["configured"] is True
+    assert bdf_info["max_bytes"] == 1 << 20
+    assert bdf_info["retained_bytes"] <= bdf_info["max_bytes"]
+    assert bdf_info["retained_interval"] == pytest.approx((0.0, 1.0))
+    assert bdf_info["covers_solve_interval"] is True
+    for time, (state,) in zip(times, bdf.sample_dense_history_at(times), strict=True):
+        assert state == pytest.approx(math.exp(-time), rel=2e-5)
+
+    lsode2 = Lsode2Solver(
+        equations,
+        ["y"],
+        "t",
+        [1.0],
+        0.0,
+        1.0,
+        0.05,
+        dense_history_max_bytes=1 << 20,
+    )
+    lsode2.solve()
+    lsode2_info = lsode2.dense_history_info()
+    assert lsode2_info["configured"] is True
+    assert lsode2_info["retained_bytes"] <= lsode2_info["max_bytes"]
+    assert lsode2_info["retained_interval"] == pytest.approx((0.0, 1.0))
+    for time, (state,) in zip(times, lsode2.sample_dense_history_at(times), strict=True):
+        assert state == pytest.approx(math.exp(-time), rel=3e-5)
+
+    disabled = BdfSolver(equations, ["y"], "t", [1.0], 0.0, 1.0, 0.05)
+    disabled.solve()
+    assert disabled.dense_history_info() == {
+        "configured": False,
+        "max_bytes": None,
+        "retained_bytes": None,
+        "retained_interval": None,
+        "evicted_segments": None,
+        "recording_stopped": None,
+        "allocation_failed": None,
+        "covers_solve_interval": None,
+    }
+    with pytest.raises(InvalidConfigurationError):
+        disabled.sample_dense_history_at(times)
+
+    with pytest.raises(InvalidConfigurationError):
+        BdfSolver(
+            equations,
+            ["y"],
+            "t",
+            [1.0],
+            0.0,
+            1.0,
+            0.05,
+            dense_history_max_bytes=0,
+        )
+
+
+def test_stiff_api_dense_history_survives_solve_dispatch():
+    from rustedscithe import StiffSolverRequest
+
+    times = [0.0, 0.21, 0.73, 1.0]
+    for factory in (StiffSolverRequest.bdf, StiffSolverRequest.lsode2):
+        prepared = factory(
+            [Expr.parse("-y")],
+            ["y"],
+            "t",
+            [1.0],
+            0.0,
+            1.0,
+            0.05,
+            dense_history_max_bytes=1 << 20,
+        ).prepare()
+        prepared.solve()
+        info = prepared.dense_history_info()
+        assert info["configured"] is True
+        assert info["retained_bytes"] <= info["max_bytes"]
+        values = prepared.sample_dense_history_at(times)
+        for time, (state,) in zip(times, values, strict=True):
+            assert state == pytest.approx(math.exp(-time), rel=5e-5)

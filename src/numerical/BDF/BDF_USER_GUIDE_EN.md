@@ -1,5 +1,14 @@
 # BDF User Guide
 
+## Retained Native Dense History
+
+Set `BdfSolverOptions::with_dense_history(DenseHistoryConfig::new(max_bytes)?)`
+to retain accepted product-form polynomials for arbitrary post-solve queries.
+The positive byte budget bounds retained segment storage; old segments are
+evicted first, and `dense_history_ref()` reports the actual interval, bytes,
+evictions and whether the complete solve remains covered. The feature is off by
+default and performs no history allocation or coefficient copy when disabled.
+
 For named `Expr` aliases expanded before solver preparation, see the shared
 [symbolic substitutions guide](../StiffAPI/SYMBOLIC_SUBSTITUTIONS_GUIDE_EN.md).
 

@@ -1,5 +1,26 @@
 # LSODE2 Guide for Python
 
+## Retained Native Dense History
+
+Pass the optional `dense_history_max_bytes` constructor argument to retain
+accepted native Nordsieck polynomials for arbitrary post-solve queries:
+
+```python
+solver = Lsode2Solver(..., dense_history_max_bytes=64 * 1024 * 1024)
+solution = solver.solve()
+states = solver.sample_dense_history_at([0.0, 0.25, 0.5, 1.0])
+history = solver.dense_history_info()
+```
+
+The result contains one state row per requested time. When the option is
+omitted, LSODE2 does not allocate or copy dense-history coefficients. The
+positive byte budget bounds retained segment storage; if old segments have
+been evicted, queries are accepted only in the reported retained interval.
+`dense_history_info()` exposes the retained interval, byte usage, eviction
+count and whether the complete solve interval remains available.
+This post-solve history is distinct from fixed-grid sampling configured before
+the solve.
+
 ## Native sampled output
 
 Pass exactly one of `sample_count=...` or `sample_times=[...]` to

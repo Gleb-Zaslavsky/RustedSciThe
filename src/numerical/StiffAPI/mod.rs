@@ -1294,6 +1294,38 @@ impl PreparedStiffSolver {
         })
     }
 
+    /// Sample a retained native BDF/LSODE2 polynomial after solve. History
+    /// retention must have been explicitly enabled in the native options.
+    pub fn sample_dense_history_at(
+        &self,
+        times: &[f64],
+    ) -> Result<DMatrix<f64>, StiffPostprocessError> {
+        let history = match self {
+            Self::Bdf(solver) => solver.dense_history_ref(),
+            Self::Lsode2(solver) => solver.dense_history_ref(),
+            Self::Radau(_) | Self::BackwardEuler(_) => None,
+        }
+        .ok_or(StiffPostprocessError::DenseHistory(
+            crate::numerical::interpolation::nordsieck_dense_history::DenseHistoryError::
+                NoRetainedSegments,
+        ))?;
+        history
+            .sample_at(times)
+            .map_err(StiffPostprocessError::DenseHistory)
+    }
+
+    /// Borrow retained native history for BDF/LSODE2, if explicitly enabled.
+    pub fn dense_history_ref(
+        &self,
+    ) -> Option<&crate::numerical::interpolation::nordsieck_dense_history::NordsieckDenseHistory>
+    {
+        match self {
+            Self::Bdf(solver) => solver.dense_history_ref(),
+            Self::Lsode2(solver) => solver.dense_history_ref(),
+            Self::Radau(_) | Self::BackwardEuler(_) => None,
+        }
+    }
+
     /// Borrow the native BDF solver when selected.
     pub fn as_bdf(&self) -> Option<&BdfSolver> {
         match self {
@@ -2606,6 +2638,7 @@ pub enum StiffPostprocessError {
     },
     RadauSolutionRequired,
     RadauSampling(RadauError),
+    DenseHistory(crate::numerical::interpolation::nordsieck_dense_history::DenseHistoryError),
     InvalidDataset(PostprocessError),
     PlanExecution {
         solver: StiffSolverKind,
@@ -2623,6 +2656,7 @@ impl fmt::Display for StiffPostprocessError {
                 f.write_str("Radau postprocessing requires the RadauSolution returned by solve(y0)")
             }
             Self::RadauSampling(error) => write!(f, "Radau output sampling failed: {error}"),
+            Self::DenseHistory(error) => write!(f, "native dense-history sampling failed: {error}"),
             Self::InvalidDataset(error) => write!(f, "invalid postprocessing dataset: {error}"),
             Self::PlanExecution { solver, source } => {
                 write!(f, "{solver:?} postprocessing plan failed: {source}")
@@ -2635,6 +2669,7 @@ impl Error for StiffPostprocessError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::RadauSampling(error) => Some(error),
+            Self::DenseHistory(error) => Some(error),
             Self::InvalidDataset(error) | Self::PlanExecution { source: error, .. } => Some(error),
             Self::ResultUnavailable { .. } | Self::RadauSolutionRequired => None,
         }
