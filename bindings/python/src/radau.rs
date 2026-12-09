@@ -21,6 +21,8 @@ use rustedscithe_core::numerical::Radau::api::{
     RadauSolution as CoreRadauSolution, RadauSolver as CoreRadauSolver, RadauTelemetryMode,
     RadauTelemetryScopeKind,
 };
+use rustedscithe_core::numerical::interpolation::trajectory_sampling::SampleGrid;
+use rustedscithe_core::numerical::ivp_events::{IvpEventDefinition, IvpEventMonitor};
 
 use crate::aot::{generated_config, provenance_fields};
 use crate::contract::SolverOptions;
@@ -29,6 +31,7 @@ use crate::errors::{
     SolverError, SolverPanicState, UnsupportedOptionError, annotate_native, catch_panic,
 };
 use crate::expr::PyExpr;
+use crate::ivp_events::{PyIvpEvent, PyIvpEventOccurrence, PyIvpEventOptions};
 use crate::parameter_loop::{PyIvpParameterLoopPoint, run_parameter_loop};
 use crate::telemetry::write_report;
 
@@ -252,6 +255,7 @@ pub(crate) fn map_radau_error(error: RadauError) -> PyErr {
     let (mapped, stage) = match error.kind() {
         RadauErrorKind::Cancelled => (SolverError::new_err(message), "solve"),
         RadauErrorKind::Configuration => (InvalidConfigurationError::new_err(message), "prepare"),
+        RadauErrorKind::StateBounds => (SolverError::new_err(message), "solve"),
         RadauErrorKind::SymbolicSubstitution => (PreparationError::new_err(message), "prepare"),
         RadauErrorKind::Unsupported => (UnsupportedOptionError::new_err(message), "prepare"),
         RadauErrorKind::Aot | RadauErrorKind::Workspace => {
@@ -265,7 +269,8 @@ pub(crate) fn map_radau_error(error: RadauError) -> PyErr {
         | RadauErrorKind::StepUnderflow
         | RadauErrorKind::StepControl
         | RadauErrorKind::LinearSolve
-        | RadauErrorKind::Output => (SolverError::new_err(message), "solve"),
+        | RadauErrorKind::Output
+        | RadauErrorKind::Event => (SolverError::new_err(message), "solve"),
     };
     annotate_native(mapped, stage, "radau5", "native", &native_kind)
 }
@@ -398,6 +403,17 @@ impl RadauSolution {
 
 #[pymethods]
 impl RadauSolution {
+    /// Localized events found during this solve; empty when none were configured.
+    #[getter]
+    pub fn event_occurrences(&self) -> Vec<PyIvpEventOccurrence> {
+        self.native
+            .event_occurrences()
+            .iter()
+            .cloned()
+            .map(PyIvpEventOccurrence::from)
+            .collect()
+    }
+
     #[getter]
     /// Terminal integration time of this detached solution.
     pub fn final_time(&self) -> f64 {
@@ -652,6 +668,7 @@ pub struct RadauSolver {
     pending_problem: Option<RadauProblem>,
     config: RadauConfig,
     solver: Option<CoreRadauSolver>,
+    events: Option<IvpEventMonitor>,
     parameter_count: usize,
     default_parameter_values: Vec<f64>,
     telemetry_mode: RadauTelemetryMode,
@@ -676,7 +693,7 @@ impl RadauSolver {
     /// Optional `parameter_values` become the default binding for `solve()`;
     /// an explicit parameter vector passed to `solve()` overrides them.
     #[new]
-    #[pyo3(signature=(expressions, state_variables, time_variable, t0, t_end, max_step, rtol=1e-3, atol=1e-6, options=None, parameters=None, jacobian=None, output="final", first_step=None, max_steps=1_000_000, max_newton_iterations=6, max_retries=12, parameter_values=None, substitutions=None))]
+    #[pyo3(signature=(expressions, state_variables, time_variable, t0, t_end, max_step, rtol=1e-3, atol=1e-6, options=None, parameters=None, jacobian=None, output="final", first_step=None, max_steps=1_000_000, max_newton_iterations=6, max_retries=12, parameter_values=None, substitutions=None, sample_times=None, sample_count=None))]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         expressions: Vec<PyExpr>,
@@ -697,6 +714,8 @@ impl RadauSolver {
         max_retries: usize,
         parameter_values: Option<Vec<f64>>,
         substitutions: Option<HashMap<String, PyExpr>>,
+        sample_times: Option<Vec<f64>>,
+        sample_count: Option<usize>,
     ) -> PyResult<Self> {
         validate_names(&state_variables, "state_variables", false)?;
         if expressions.len() != state_variables.len() {
@@ -811,11 +830,43 @@ impl RadauSolver {
         let logging_level = crate::contract::native_logging_level(&options, "radau5")?;
         let (frontend, telemetry_mode, execution_policy, matrix_layout) = validate_route(&options)?;
         let output = match output.trim().to_ascii_lowercase().as_str() {
-            "final" | "final_only" => RadauOutputPolicy::FinalOnly,
-            "dense" => RadauOutputPolicy::Dense,
+            "final" | "final_only" => {
+                if sample_times.is_some() || sample_count.is_some() {
+                    return Err(InvalidConfigurationError::new_err(
+                        "sample_times/sample_count require output='sampled'",
+                    ));
+                }
+                RadauOutputPolicy::FinalOnly
+            }
+            "dense" => {
+                if sample_times.is_some() || sample_count.is_some() {
+                    return Err(InvalidConfigurationError::new_err(
+                        "sample_times/sample_count cannot be combined with output='dense'",
+                    ));
+                }
+                RadauOutputPolicy::Dense
+            }
+            "sampled" => {
+                let grid = match (sample_times, sample_count) {
+                    (Some(times), None) => SampleGrid::explicit(times, t0, t_end),
+                    (None, Some(count)) => SampleGrid::uniform(t0, t_end, count),
+                    (Some(_), Some(_)) => {
+                        return Err(InvalidConfigurationError::new_err(
+                            "provide either sample_times or sample_count, not both",
+                        ));
+                    }
+                    (None, None) => {
+                        return Err(InvalidConfigurationError::new_err(
+                            "output='sampled' requires sample_times or sample_count",
+                        ));
+                    }
+                }
+                .map_err(|error| InvalidConfigurationError::new_err(error.to_string()))?;
+                RadauOutputPolicy::Sampled(grid.times().to_vec())
+            }
             _ => {
                 return Err(UnsupportedOptionError::new_err(
-                    "Radau output must be 'final' or 'dense'",
+                    "Radau output must be 'final', 'dense' or 'sampled'",
                 ));
             }
         };
@@ -883,6 +934,7 @@ impl RadauSolver {
             pending_problem: Some(problem),
             config,
             solver: None,
+            events: None,
             parameter_count,
             default_parameter_values,
             telemetry_mode,
@@ -923,6 +975,30 @@ impl RadauSolver {
     /// Return whether symbolic callbacks and the selected linear backend are prepared.
     pub fn is_prepared(&self) -> bool {
         self.solver.is_some()
+    }
+
+    /// Prepare event expressions and enable native localized-event detection.
+    pub fn try_set_events(
+        &mut self,
+        events: Vec<PyIvpEvent>,
+        options: PyRef<'_, PyIvpEventOptions>,
+    ) -> PyResult<()> {
+        self.prepare()?;
+        let definitions: Vec<IvpEventDefinition> =
+            events.into_iter().map(|event| event.inner).collect();
+        let monitor = self
+            .solver
+            .as_ref()
+            .ok_or_else(|| InvalidConfigurationError::new_err("Radau solver is not prepared"))?
+            .prepare_events(definitions, options.inner)
+            .map_err(map_radau_error)?;
+        self.events = Some(monitor);
+        Ok(())
+    }
+
+    /// Disable event detection without changing prepared callbacks.
+    pub fn clear_events(&mut self) {
+        self.events = None;
     }
 
     /// Solve one initial state, optionally binding declared value-only parameters.
@@ -975,12 +1051,8 @@ impl RadauSolver {
                     parameter_values.len()
                 )));
             }
-            self.solver
-                .as_mut()
-                .ok_or_else(|| InvalidConfigurationError::new_err("Radau solver is not prepared"))?
-                .try_solve_with_parameter_values(&y0, &parameter_values)
+            self.solve_native_with_parameters(&y0, &parameter_values)
                 .map(RadauSolution::from_native)
-                .map_err(map_radau_error)
         })
     }
 
@@ -1012,6 +1084,11 @@ impl RadauSolver {
         t_end: f64,
         parameter_values: Vec<f64>,
     ) -> PyResult<RadauSolution> {
+        if self.events.is_some() {
+            return Err(UnsupportedOptionError::new_err(
+                "with events configured, call restart(t0, t_end) followed by solve_with_parameter_values; atomic event-aware interval rebinding is not available yet",
+            ));
+        }
         finite_vector(&y0, "y0")?;
         finite_vector(&parameter_values, "parameter_values")?;
         validate_scalar(t0, "t0")?;
@@ -1116,6 +1193,23 @@ impl RadauSolver {
 }
 
 impl RadauSolver {
+    fn solve_native_with_parameters(
+        &mut self,
+        y0: &[f64],
+        parameters: &[f64],
+    ) -> PyResult<CoreRadauSolution> {
+        let Some(solver) = self.solver.as_mut() else {
+            return Err(InvalidConfigurationError::new_err(
+                "Radau solver is not prepared",
+            ));
+        };
+        let result = match self.events.as_mut() {
+            Some(events) => solver.try_solve_with_prepared_events(y0, parameters, events),
+            None => solver.try_solve_with_parameter_values(y0, parameters),
+        };
+        result.map_err(map_radau_error)
+    }
+
     fn solve_inner(
         &mut self,
         y0: Vec<f64>,
@@ -1137,12 +1231,8 @@ impl RadauSolver {
         let mut aot_metadata = self.aot_metadata.clone();
         aot_metadata.insert("execution".to_owned(), self.execution.clone());
         aot_metadata.insert("route".to_owned(), self.frontend.clone());
-        self.solver
-            .as_mut()
-            .ok_or_else(|| InvalidConfigurationError::new_err("Radau solver is not prepared"))?
-            .try_solve_with_parameter_values(&y0, &parameters)
+        self.solve_native_with_parameters(&y0, &parameters)
             .map(|native| RadauSolution::from_native_with_metadata(native, aot_metadata))
-            .map_err(map_radau_error)
     }
 }
 

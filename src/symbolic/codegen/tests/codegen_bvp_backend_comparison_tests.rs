@@ -485,16 +485,28 @@ fn unique_compare_artifact_dir(scenario: &str, variant: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .expect("system clock should be after unix epoch")
         .as_nanos();
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join("test-artifacts")
-        .join("cbcmp")
-        .join(format!(
-            "{}-{}-{}-{nonce}",
-            sanitize_label(scenario),
-            sanitize_label(variant),
-            std::process::id()
-        ))
+    // Rust AOT creates a nested Cargo `target/.../build/.../OUT_DIR` tree.
+    // Keep generated test crates near a drive root on Windows so link.exe's
+    // output paths remain below the legacy MAX_PATH limit.
+    let root = if cfg!(windows) {
+        std::env::var_os("RST_AOT_TEST_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let drive = std::env::var_os("SystemDrive").unwrap_or_else(|| "C:".into());
+                PathBuf::from(drive).join("_rst-aot-tests")
+            })
+    } else {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-artifacts")
+            .join("cbcmp")
+    };
+    root.join(format!(
+        "{}-{}-{}-{nonce}",
+        sanitize_label(scenario),
+        sanitize_label(variant),
+        std::process::id()
+    ))
 }
 
 fn sanitize_label(label: &str) -> String {

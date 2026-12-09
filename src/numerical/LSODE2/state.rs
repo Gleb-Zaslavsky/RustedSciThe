@@ -55,6 +55,51 @@ impl std::fmt::Display for Lsode2RuntimeStateError {
 
 impl std::error::Error for Lsode2RuntimeStateError {}
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum Lsode2DenseOutputError {
+    NoAcceptedCorrectorStep,
+    NonFiniteTime(f64),
+    TimeOutsideAcceptedInterval { time: f64, start: f64, end: f64 },
+    InvalidScale(f64),
+    History(Lsode2HistoryError),
+}
+
+impl std::fmt::Display for Lsode2DenseOutputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoAcceptedCorrectorStep => {
+                write!(f, "LSODE2 has no accepted corrector step for interpolation")
+            }
+            Self::NonFiniteTime(time) => {
+                write!(f, "LSODE2 interpolation time is non-finite: {time}")
+            }
+            Self::TimeOutsideAcceptedInterval { time, start, end } => write!(
+                f,
+                "LSODE2 interpolation time {time} is outside accepted interval [{start}, {end}]"
+            ),
+            Self::InvalidScale(scale) => {
+                write!(f, "LSODE2 dense-output Nordsieck scale is invalid: {scale}")
+            }
+            Self::History(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for Lsode2DenseOutputError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::History(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<Lsode2HistoryError> for Lsode2DenseOutputError {
+    fn from(value: Lsode2HistoryError) -> Self {
+        Self::History(value)
+    }
+}
+
 impl From<Lsode2HistoryError> for Lsode2RuntimeStateError {
     fn from(value: Lsode2HistoryError) -> Self {
         Self::History(value)
@@ -115,9 +160,18 @@ pub struct Lsode2RuntimeState {
     nordsieck: Lsode2NordsieckHistory,
     predicted_nordsieck: Lsode2NordsieckHistory,
     staged_higher_order_correction: Option<Vec<f64>>,
+    last_accepted_dense_step: Option<Lsode2AcceptedDenseStep>,
     first_derivative_refresh_requested: bool,
     y_history: Lsode2YHistory,
     step_controller: Lsode2StepController,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Lsode2AcceptedDenseStep {
+    start: f64,
+    end: f64,
+    scale: f64,
+    order: usize,
 }
 
 impl Lsode2RuntimeState {
@@ -143,6 +197,7 @@ impl Lsode2RuntimeState {
             y_pred: y0.to_vec(),
             predicted_nordsieck: Lsode2NordsieckHistory::new(y0.len(), max_order)?,
             staged_higher_order_correction: None,
+            last_accepted_dense_step: None,
             // ODEPACK/DSTODA parity:
             // before the very first predictor/corrector step, YH(:,2) must be
             // initialized from H0 * F(t0, y0). Native step engine performs this
@@ -167,6 +222,36 @@ impl Lsode2RuntimeState {
             return Err(Lsode2RuntimeStateError::InvalidStepSize(h_new));
         }
         self.h = h_new;
+        self.last_accepted_dense_step = None;
+        Ok(())
+    }
+
+    /// Evaluate the last accepted direct-corrector Nordsieck polynomial at a
+    /// point in its accepted time interval, writing into caller-owned storage.
+    pub fn interpolate_last_accepted_step_into(
+        &self,
+        time: f64,
+        output: &mut [f64],
+    ) -> Result<(), Lsode2DenseOutputError> {
+        if !time.is_finite() {
+            return Err(Lsode2DenseOutputError::NonFiniteTime(time));
+        }
+        let accepted = self
+            .last_accepted_dense_step
+            .ok_or(Lsode2DenseOutputError::NoAcceptedCorrectorStep)?;
+        if time < accepted.start.min(accepted.end) || time > accepted.start.max(accepted.end) {
+            return Err(Lsode2DenseOutputError::TimeOutsideAcceptedInterval {
+                time,
+                start: accepted.start,
+                end: accepted.end,
+            });
+        }
+        if !accepted.scale.is_finite() || accepted.scale == 0.0 {
+            return Err(Lsode2DenseOutputError::InvalidScale(accepted.scale));
+        }
+        let scaled_offset = (time - accepted.end) / accepted.scale;
+        self.nordsieck
+            .evaluate_scaled_offset_into(accepted.order, scaled_offset, output)?;
         Ok(())
     }
 
@@ -287,6 +372,7 @@ impl Lsode2RuntimeState {
         let diffs = self.y_history.backward_differences(self.order)?;
         backward_differences_to_nordsieck(diffs.as_slice(), self.order, &mut self.nordsieck)?;
         self.nordsieck.zero_from(self.order + 1)?;
+        self.last_accepted_dense_step = None;
         Ok(decision)
     }
 
@@ -346,6 +432,7 @@ impl Lsode2RuntimeState {
 
         let order_before_accept = self.order;
         let h_before_accept = self.h;
+        let t_before_accept = self.t;
         let decision = self.step_controller.accept(
             self.h,
             self.order,
@@ -383,10 +470,17 @@ impl Lsode2RuntimeState {
                 order_before_accept,
                 decision.order_new,
             )?;
+            self.last_accepted_dense_step = Some(Lsode2AcceptedDenseStep {
+                start: t_before_accept,
+                end: t_new,
+                scale: decision.h_next,
+                order: decision.order_new,
+            });
         } else {
             let diffs = self.y_history.backward_differences(self.order)?;
             backward_differences_to_nordsieck(diffs.as_slice(), self.order, &mut self.nordsieck)?;
             self.nordsieck.zero_from(self.order + 1)?;
+            self.last_accepted_dense_step = None;
         }
         self.update_staged_higher_order_correction(accumulated_correction);
 
@@ -397,6 +491,7 @@ impl Lsode2RuntimeState {
         &mut self,
         error_norm: f64,
     ) -> Result<Lsode2RetryDecision, Lsode2RuntimeStateError> {
+        self.last_accepted_dense_step = None;
         let h_old = self.h;
         let order_old = self.order;
         let decision = self
@@ -414,6 +509,7 @@ impl Lsode2RuntimeState {
         h_new: f64,
         order_new: usize,
     ) -> Result<Lsode2RetryDecision, Lsode2RuntimeStateError> {
+        self.last_accepted_dense_step = None;
         let h_old = self.h;
         let order_old = self.order;
         let decision = self
@@ -429,6 +525,7 @@ impl Lsode2RuntimeState {
     pub fn reset_after_repeated_error_failures(
         &mut self,
     ) -> Result<Lsode2RetryDecision, Lsode2RuntimeStateError> {
+        self.last_accepted_dense_step = None;
         let h_old = self.h;
         let rh = (self.step_controller.config().h_min / h_old.abs()).max(0.1);
         let h_new = h_old * rh;
@@ -457,6 +554,7 @@ impl Lsode2RuntimeState {
     pub fn reject_after_nonlinear_failure(
         &mut self,
     ) -> Result<Lsode2RetryDecision, Lsode2RuntimeStateError> {
+        self.last_accepted_dense_step = None;
         let h_old = self.h;
         let order_old = self.order;
         let decision = self
@@ -499,6 +597,7 @@ impl Lsode2RuntimeState {
         &mut self,
         new_max_order: usize,
     ) -> Result<(), Lsode2RuntimeStateError> {
+        self.last_accepted_dense_step = None;
         if new_max_order == 0 {
             return Err(Lsode2HistoryError::InvalidOrder {
                 order: 0,

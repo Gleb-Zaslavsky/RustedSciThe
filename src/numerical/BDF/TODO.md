@@ -1,5 +1,69 @@
 # BDF: Audit and Refactoring Plan
 
+## Uniform/Explicit Output Sampling (implemented, 2026-12-09)
+
+- [x] Add an opt-in standalone BDF sampled-solve API that accepts either a
+  uniform output count over the configured interval or explicit sample times.
+  Sampling is observational only: it must not force integration steps onto the
+  output grid or alter accepted/rejected steps, final state, or RHS/Jacobian
+  counts.
+- [x] During accepted-step processing, evaluate requested times through the
+  existing allocation-free Nordsieck dense evaluator and write into reusable
+  caller-owned buffers. Do not retain every step polynomial or copy the full
+  native trajectory when sampling was not requested.
+- [x] Define partial-grid behavior for terminal events and early termination:
+  return only requested times reached by the solve, while retaining the exact
+  event/termination endpoint in the existing result contract; never fabricate
+  samples beyond the reached interval.
+- [x] Test native interior accuracy, endpoints, ordinary-trajectory identity,
+  unchanged RHS/Jacobian counters, interval validation, backward integration,
+  terminal events and early-stop prefix.
+- [x] Document that this is native BDF dense output, not post-solve
+  interpolation over retained nodes. Post-solve resampling would require a
+  separate opt-in dense-history policy and storage review.
+
+## IVP Events and Transactional Segments (implemented, 2026-12-08)
+
+Follow the [shared contract and acceptance fixtures](../StiffAPI/TODO.md#kithe-ivp-events-hard-bounds-and-transactional-segments-implemented-2026-12-08).
+- [x route-local] Add hard state bounds to the BDF core and high-level API.
+  Guard initial values, automatic initial-step probes, FD perturbations,
+  predictors and Newton iterates before RHS/Jacobian callbacks; expose typed
+  violations rather than NaN/string signaling. Configure bounds before backend
+  preparation to avoid silently replacing active multistep history. Tests
+  prove invalid states never reach callbacks for native FD and symbolic routes.
+  StiffAPI and Python bound forwarding are implemented. Atomic publication is
+  provided additively by `StiffSegmentSession`, without changing native
+  rebind-then-solve methods.
+- [x] Keep `try_set_stop_condition` as the legacy accepted-node check. An
+  allocation-free Nordsieck continuous evaluator now mirrors the local SciPy
+  `BdfDenseOutput` formula, including next-proposed-step scaling, and passes
+  endpoint/interior checks on analytic exponential decay. A stiff-decay
+  regression now exercises rejected attempts and order changes while checking
+  every accepted interval midpoint. A two-component analytic fixture now also
+  checks quarter/mid/three-quarter points across every accepted step while
+  retries and order changes occur. The focused dense-output group passed 4/4,
+  and the full BDF Debug filter passed `108 passed; 0 failed; 13 ignored`.
+  This interpolator now supports opt-in localized events without changing the
+  legacy stop-condition behavior. A terminal root is published as the segment
+  endpoint while persistent BDF history remains at the accepted step endpoint.
+- [x] Resolve terminal-root lifecycle: BDF reports `StoppedByEvent`, publishes
+  the localized trajectory endpoint, and returns typed
+  `TerminalEventRequiresFreshRestart` if asked to continue its hidden
+  multistep history. A caller can start a fresh segment from the event state.
+  StiffAPI, TaskDocument and Python tests cover this policy.
+- [x] Add an additive transactional owner for candidate parameter/state
+  updates. The session keeps the committed parameter vector and output separate
+  from the native solver's private mutable slots; each retry reapplies the full
+  committed vector and resets BDF history from the committed endpoint. It does
+  not promise opaque internal history rollback. Tests cover pre-cancelled
+  rebinding, native RHS-domain failure, preserved output/binding/events and
+  successful retry. Existing rebind APIs are unchanged.
+- [x] Audit bounds across initial-step selection, RHS/Jacobian, explicit/refresh
+  and FD probes on supported routes. Typed violations are returned before an
+  invalid callback state is evaluated; accepted-segment localization tests
+  cover interior roots. Disabled policies remain absent/optional and add no
+  history copies or event evaluator work.
+
 ## StiffAPI Attempt Diagnostics
 
 - [x] Correlate opt-in StiffAPI attempt reports with a unique `solve_id`; failed retries expose
@@ -253,10 +317,10 @@ numerical contract.
 | Constant-J Newton failure | `current_jac = self.jac is None`; failure skips same-J refresh and halves step | Previously initialized `current_jac=false`, causing an unnecessary second Newton solve at the same candidate although constant J cannot refresh | Fixed: initialize `current_jac` from `JacobianRefreshPolicy::Constant`. Regression `constant_jacobian_newton_failure_reduces_step_without_same_candidate_retry` passes. |
 | State-dependent/FD Jacobian refresh and LU | Refresh once after failed Newton when `current_jac` is false; refactor shifted matrix; error-based rejection retains LU, order/step change invalidates it | Corresponding refresh policies and factorization lifetime in `_step_impl` | Standard matched FD case agrees on `njev`, `nlu`, accepted/rejected steps, order changes, Newton and linear solve counts. The stale constant-J retry case differs by one LU (`245` Rust vs `244` SciPy), localized to the final boundary step: Rust clips a candidate that rounds just beyond `t_bound` and invalidates LU; SciPy lands on the bound and reuses LU. All prior 278 accepted-step LU deltas match; this is a documented endpoint-rounding branch difference, not a hidden controller/retry divergence. |
 | Local error and order controller | Accepted-state scale; current and adjacent-order error estimates; argmax of three order factors; cap factor at 10 | `fill_tolerance_scale` on converged state; `select_order_and_step_factor`; configurable `max_order_cap` | Default cap 5 and equations match by inspection. Matched stories now compare accepted/rejected attempts and order-change totals (stiff scalar `6`, Robertson `4`, FD `6`, backward `6`, auto-first-step `4`, equal to SciPy 1.18.1). `max_order_cap < 5` is a Rust API extension. |
-| Dense output | `BdfDenseOutput` cumulative-product polynomial over the stored difference table | No public Rust BDF dense-output evaluator; accepted adaptive trajectory is exposed | Three shared interior-time checks compare SciPy dense interpolation with independent Rust solves ending at those times. This strengthens trajectory evidence but does not validate Rust's interpolation implementation; direct parity remains unavailable until Rust exposes an evaluator. |
+| Dense output | `BdfDenseOutput` cumulative-product polynomial over the stored difference table | `BDF::evaluate_last_accepted_step_into` evaluates the last accepted interval into caller-owned storage without allocation | Rust endpoint/interior checks include an elevated-order stiff-decay case with rejected attempts and order changes. The pinned SciPy story below remains trajectory comparison, not direct interpolation parity. |
 | Initial-step selection and finite-difference Jacobian | `common.py::select_initial_step`, `num_jac` | `common.rs::try_select_initial_step`, adaptive dense FD helper | Auto-first-step scalar case matches final state and native work counters. FD case has identical accepted/rejected steps, `njev=2`, and `nlu=47`. SciPy reports `nfev=506`, while raw RHS callbacks are 510 (2 FD baseline + 2 FD probes); Rust reports 509 actual callbacks because it reuses the initial RHS as the initial FD baseline. Thus `nfev` differs by design, not by an unexplained callback discrepancy. |
 
-Debug evidence: the pinned SciPy 1.18.1 story passes ten matched cases: constant/FD Jacobians, stale constant-J retry, Robertson, backward integration, automatic first step, short HIRES, combustion-like kinetics, a non-autonomous mixed-scale system and a fully coupled dense system. It compares final states plus three shared interior times; maximum scaled drift is `1.109e-7` at final state and `0.404` across samples, under the explicit gate of `2`. Accepted/rejected attempts, order changes, Newton work and linear solves match. FD `nfev` deltas are explained by SciPy excluding finite-difference baseline/probe calls while Rust reuses its initial RHS. Attempt-level LU tracing localizes the sole factorization difference (`245` vs `244`) to final-boundary rounding; all preceding 278 per-step LU deltas match. This is a documented floating-point branch difference, not an unexplained algorithm divergence. Separate Rust-only contracts cover `max_steps`, callback errors, no-progress and typed underflow; SciPy has no equivalent for the configured step budget, and callback/error APIs differ. Direct dense-output parity remains unavailable because standalone Rust BDF has no public evaluator.
+Debug evidence: the pinned SciPy 1.18.1 story passes ten matched cases: constant/FD Jacobians, stale constant-J retry, Robertson, backward integration, automatic first step, short HIRES, combustion-like kinetics, a non-autonomous mixed-scale system and a fully coupled dense system. It compares final states plus three shared interior times; maximum scaled drift is `1.109e-7` at final state and `0.404` across samples, under the explicit gate of `2`. Accepted/rejected attempts, order changes, Newton work and linear solves match. FD `nfev` deltas are explained by SciPy excluding finite-difference baseline/probe calls while Rust reuses its initial RHS. Attempt-level LU tracing localizes the sole factorization difference (`245` vs `244`) to final-boundary rounding; all preceding 278 per-step LU deltas match. This is a documented floating-point branch difference, not an unexplained algorithm divergence. Separate Rust-only contracts cover `max_steps`, callback errors, no-progress and typed underflow; SciPy has no equivalent for the configured step budget, and callback/error APIs differ. The SciPy story remains trajectory comparison, not direct parity between the dense-output implementations.
 
 **Parity conclusion (2026-10-12):** Rust BDF numerical-core parity is closed for
 the matched SciPy 1.18.1 workload/controller matrix above. This is not full

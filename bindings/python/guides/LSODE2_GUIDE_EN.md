@@ -1,5 +1,16 @@
 # LSODE2 Guide for Python
 
+## Native sampled output
+
+Pass exactly one of `sample_count=...` or `sample_times=[...]` to
+`Lsode2Solver`. The native accepted-step route evaluates these points using
+LSODE2's Adams/BDF Nordsieck interpolant; it does not change the adaptive step
+sequence. Read them from `solution.sampled_times()` and
+`solution.sampled_states()`. The original accepted trajectory remains in
+`times()`/`states()`. Early stop conditions and terminal events return only the
+requested prefix reached by the solve. Sampling is unavailable on bridge and
+probe-before-bridge routes and is rejected rather than approximated linearly.
+
 LSODE2 is the broad IVP workhorse when the problem may be nonstiff or stiff,
 or when Sparse/Banded matrix structure is important. Its automatic controller
 can switch between Adams and BDF families. It is distinct from the smaller

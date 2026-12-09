@@ -25,6 +25,7 @@ use crate::telemetry::write_report;
 use rustedscithe_core::numerical::BDF::BDF_api::{
     BdfSolveError, BdfSolverOptions, BdfTelemetryMode, ODEsolver,
 };
+use rustedscithe_core::numerical::interpolation::trajectory_sampling::SampleGrid;
 use rustedscithe_core::symbolic::ivp_telemetry::IvpLambdifyExecutionPolicy;
 
 /// Adapt Python callbacks to BDF's native callback ABI.
@@ -236,11 +237,16 @@ pub(crate) fn map_bdf_error(error: BdfSolveError) -> PyErr {
             }
             error @ (BdfSolveError::InvalidMaxSteps
             | BdfSolveError::InvalidContinuationBound
-            | BdfSolveError::ContinuationRequiresPreparedBackend) => {
+            | BdfSolveError::ContinuationRequiresPreparedBackend
+            | BdfSolveError::EventConfiguration(_)
+            | BdfSolveError::TerminalEventRequiresFreshRestart) => {
                 InvalidConfigurationError::new_err(error.to_string())
             }
             BdfSolveError::MaxStepsExceeded { .. } => ExhaustionError::new_err(error.to_string()),
             BdfSolveError::Step(error) => SolverError::new_err(error.to_string()),
+            BdfSolveError::EventEvaluation(error) => SolverError::new_err(error.to_string()),
+            BdfSolveError::EventScan(error) => SolverError::new_err(error.to_string()),
+            BdfSolveError::Sampling(error) => SolverError::new_err(error.to_string()),
             BdfSolveError::Cancelled { .. } => SolverError::new_err(error.to_string()),
         },
         "solve",
@@ -248,6 +254,26 @@ pub(crate) fn map_bdf_error(error: BdfSolveError) -> PyErr {
         "native",
         &native_kind,
     )
+}
+
+pub(crate) fn bdf_sample_grid(
+    t0: f64,
+    t_end: f64,
+    sample_count: Option<usize>,
+    sample_times: Option<Vec<f64>>,
+) -> PyResult<Option<SampleGrid>> {
+    match (sample_count, sample_times) {
+        (Some(_), Some(_)) => Err(InvalidConfigurationError::new_err(
+            "sample_count and sample_times are mutually exclusive",
+        )),
+        (Some(count), None) => SampleGrid::uniform(t0, t_end, count)
+            .map(Some)
+            .map_err(|error| InvalidConfigurationError::new_err(error.to_string())),
+        (None, Some(times)) => SampleGrid::explicit(times, t0, t_end)
+            .map(Some)
+            .map_err(|error| InvalidConfigurationError::new_err(error.to_string())),
+        (None, None) => Ok(None),
+    }
 }
 
 /// Detached result of one BDF integration.
@@ -262,6 +288,8 @@ pub(crate) fn map_bdf_error(error: BdfSolveError) -> PyErr {
 pub struct BdfSolution {
     times: Vec<f64>,
     states: Vec<Vec<f64>>,
+    sampled_times: Option<Vec<f64>>,
+    sampled_states: Option<Vec<Vec<f64>>>,
     status: String,
     telemetry_mode: String,
     counters: HashMap<String, u64>,
@@ -289,6 +317,20 @@ impl BdfSolution {
             .row_iter()
             .map(|row| row.iter().copied().collect())
             .collect();
+        let (sampled_times, sampled_states) = solver
+            .sampled_result_ref()
+            .map(|(times, values)| {
+                (
+                    Some(times.iter().copied().collect()),
+                    Some(
+                        values
+                            .row_iter()
+                            .map(|row| row.iter().copied().collect())
+                            .collect(),
+                    ),
+                )
+            })
+            .unwrap_or((None, None));
         let mut counters = HashMap::from([
             (
                 "backend_prepare_calls".to_owned(),
@@ -437,6 +479,8 @@ impl BdfSolution {
         Self {
             times: times.iter().copied().collect(),
             states,
+            sampled_times,
+            sampled_states,
             status: solver.get_status().to_owned(),
             telemetry_mode: telemetry_mode.to_owned(),
             counters,
@@ -459,6 +503,16 @@ impl BdfSolution {
     /// State rows corresponding to [`Self::times`].
     pub fn states(&self) -> Vec<Vec<f64>> {
         self.states.clone()
+    }
+
+    /// Optional values sampled with BDF's native Nordsieck continuous extension.
+    pub fn sampled_times(&self) -> Option<Vec<f64>> {
+        self.sampled_times.clone()
+    }
+
+    /// Optional sampled state rows; `None` means sampling was not requested.
+    pub fn sampled_states(&self) -> Option<Vec<Vec<f64>>> {
+        self.sampled_states.clone()
     }
 
     /// Owned NumPy array with shape `(accepted_times, state_dimension)`.
@@ -607,7 +661,7 @@ impl BdfSolver {
     /// `rtol`, `atol`, `first_step`, `max_bdf_order`, and `max_steps` control
     /// integration. `options` selects the symbolic and linear routes.
     #[new]
-    #[pyo3(signature=(expressions, state_variables, time_variable, y0, t0, t_end, max_step, rtol=1e-6, atol=1e-8, options=None, parameters=None, parameter_values=None, first_step=None, max_bdf_order=5, max_steps=1_000_000, substitutions=None))]
+    #[pyo3(signature=(expressions, state_variables, time_variable, y0, t0, t_end, max_step, rtol=1e-6, atol=1e-8, options=None, parameters=None, parameter_values=None, first_step=None, max_bdf_order=5, max_steps=1_000_000, substitutions=None, sample_count=None, sample_times=None))]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         expressions: Vec<PyExpr>,
@@ -626,6 +680,8 @@ impl BdfSolver {
         max_bdf_order: usize,
         max_steps: usize,
         substitutions: Option<HashMap<String, PyExpr>>,
+        sample_count: Option<usize>,
+        sample_times: Option<Vec<f64>>,
     ) -> PyResult<Self> {
         validate_names(&state_variables, "state_variables")?;
         if expressions.len() != state_variables.len() {
@@ -764,6 +820,11 @@ impl BdfSolver {
         .with_lambdify_execution_policy(execution_policy)
         .with_telemetry_mode(telemetry_mode)
         .with_logging_level(logging_level);
+        if let Some(grid) = bdf_sample_grid(t0, t_end, sample_count, sample_times)? {
+            native_options = native_options
+                .try_with_sample_grid(grid)
+                .map_err(|error| InvalidConfigurationError::new_err(error.to_string()))?;
+        }
         if options.execution() == "aot" {
             native_options =
                 native_options.with_generated_backend_config(generated_config(&options)?);
@@ -1098,7 +1159,7 @@ impl BdfCallbackSolver {
     /// `y0`, interval and tolerance controls have the same meaning as in
     /// [`BdfSolver`].
     #[new]
-    #[pyo3(signature=(state_dimension, t0, t_end, max_step, y0, residual_callback, jacobian_callback=None, rtol=1e-6, atol=1e-8, options=None, first_step=None, max_bdf_order=5, max_steps=1_000_000))]
+    #[pyo3(signature=(state_dimension, t0, t_end, max_step, y0, residual_callback, jacobian_callback=None, rtol=1e-6, atol=1e-8, options=None, first_step=None, max_bdf_order=5, max_steps=1_000_000, sample_count=None, sample_times=None))]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         state_dimension: usize,
@@ -1114,6 +1175,8 @@ impl BdfCallbackSolver {
         first_step: Option<f64>,
         max_bdf_order: usize,
         max_steps: usize,
+        sample_count: Option<usize>,
+        sample_times: Option<Vec<f64>>,
     ) -> PyResult<Self> {
         if state_dimension == 0 {
             return Err(InvalidConfigurationError::new_err(
@@ -1197,7 +1260,7 @@ impl BdfCallbackSolver {
         let state_variables = (0..state_dimension)
             .map(|index| format!("y{index}"))
             .collect::<Vec<_>>();
-        let native_options = BdfSolverOptions::for_bdf(
+        let mut native_options = BdfSolverOptions::for_bdf(
             Vec::new(),
             state_variables,
             "t".to_owned(),
@@ -1216,6 +1279,11 @@ impl BdfCallbackSolver {
         .with_lambdify_execution_policy(execution_policy)
         .with_telemetry_mode(telemetry_mode)
         .with_logging_level(crate::contract::native_logging_level(&options, "bdf")?);
+        if let Some(grid) = bdf_sample_grid(t0, t_end, sample_count, sample_times)? {
+            native_options = native_options
+                .try_with_sample_grid(grid)
+                .map_err(|error| InvalidConfigurationError::new_err(error.to_string()))?;
+        }
         let mut solver = ODEsolver::new_with_options(native_options);
         let jacobian_source = if let Some(jacobian) = jacobian {
             let residual_callback = move |time: f64, state: &DVector<f64>| residual(time, state);

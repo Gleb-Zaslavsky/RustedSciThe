@@ -6,6 +6,7 @@ use super::super::api::{
     RadauConfig, RadauErrorKind, RadauExecution, RadauJacobianSource, RadauNativeSolver,
     RadauTelemetryMode,
 };
+use crate::numerical::ivp_constraints::IvpStateBounds;
 
 fn config() -> RadauConfig {
     RadauConfig {
@@ -62,6 +63,112 @@ fn native_residual_only_uses_finite_difference_jacobian() {
         solution.telemetry().counters
     );
     assert!(solution.telemetry().counters["finite_difference_probes"] > 0);
+}
+
+#[test]
+fn native_finite_difference_bound_rejects_probe_before_rhs_callback() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let callback_calls = Arc::clone(&calls);
+    let mut solver = RadauNativeSolver::prepare(
+        RadauConfig {
+            t_bound: 0.1,
+            first_step: Some(0.01),
+            max_step: 0.01,
+            ..RadauConfig::default()
+        },
+        move |_t, _y: &DVector<f64>| {
+            callback_calls.fetch_add(1, Ordering::Relaxed);
+            DVector::from_vec(vec![0.0])
+        },
+        Option::<fn(f64, &DVector<f64>) -> DMatrix<f64>>::None,
+    )
+    .unwrap();
+    let bounds = IvpStateBounds::try_new(vec![None], vec![Some(1.0)]).unwrap();
+
+    let error = solver
+        .solve_with_state_bounds(&[1.0], &bounds)
+        .expect_err("the positive finite-difference probe crosses the upper bound");
+    assert_eq!(error.kind(), RadauErrorKind::StateBounds);
+    let violation = error.state_bound_violation().unwrap();
+    assert_eq!(violation.component(), 0);
+    assert!(violation.value() > 1.0);
+    assert_eq!(violation.upper(), Some(1.0));
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn native_initial_state_bound_is_checked_before_user_callback() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let callback_calls = Arc::clone(&calls);
+    let mut solver = RadauNativeSolver::prepare(
+        config(),
+        move |_t, _y: &DVector<f64>| {
+            callback_calls.fetch_add(1, Ordering::Relaxed);
+            DVector::from_vec(vec![0.0])
+        },
+        Some(|_t: f64, _y: &DVector<f64>| DMatrix::from_vec(1, 1, vec![0.0])),
+    )
+    .unwrap();
+    let bounds = IvpStateBounds::try_new(vec![Some(0.0)], vec![Some(1.0)]).unwrap();
+
+    let error = solver
+        .solve_with_state_bounds(&[1.1], &bounds)
+        .expect_err("out-of-range initial state must be rejected");
+    assert_eq!(error.kind(), RadauErrorKind::StateBounds);
+    assert_eq!(error.state_bound_violation().unwrap().component(), 0);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+    let token = crate::numerical::CancellationToken::new();
+    token.cancel();
+    let error = solver
+        .solve_with_state_bounds_and_cancellation_token(&[1.1], &bounds, &token)
+        .expect_err("invalid initial state is reported before pre-start cancellation");
+    let super::super::api::RadauCancellationError::Solver(error) = error else {
+        panic!("bounds validation must not be reported as observed cancellation");
+    };
+    assert_eq!(error.kind(), RadauErrorKind::StateBounds);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn native_stage_bound_stops_before_rhs_sees_out_of_range_trial_state() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let max_seen = Arc::new(AtomicU64::new(0.0f64.to_bits()));
+    let callback_calls = Arc::clone(&calls);
+    let callback_max_seen = Arc::clone(&max_seen);
+    let mut solver = RadauNativeSolver::prepare(
+        RadauConfig {
+            t_bound: 0.1,
+            first_step: Some(0.1),
+            max_step: 0.1,
+            ..RadauConfig::default()
+        },
+        move |_t, y: &DVector<f64>| {
+            callback_calls.fetch_add(1, Ordering::Relaxed);
+            callback_max_seen.fetch_max(y[0].to_bits(), Ordering::Relaxed);
+            DVector::from_vec(vec![1.0])
+        },
+        Some(|_t: f64, _y: &DVector<f64>| DMatrix::from_vec(1, 1, vec![0.0])),
+    )
+    .unwrap();
+    let bounds = IvpStateBounds::try_new(vec![Some(-1.0)], vec![Some(0.01)]).unwrap();
+
+    let error = solver
+        .solve_with_state_bounds(&[0.0], &bounds)
+        .expect_err("Radau's trial stages exceed the configured state ceiling");
+    assert_eq!(error.kind(), RadauErrorKind::StateBounds);
+    assert!(error.state_bound_violation().unwrap().value() > 0.01);
+    assert!(calls.load(Ordering::Relaxed) > 0);
+    assert!(f64::from_bits(max_seen.load(Ordering::Relaxed)) <= 0.01);
 }
 
 #[test]

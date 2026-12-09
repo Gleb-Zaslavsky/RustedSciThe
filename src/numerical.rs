@@ -10,6 +10,9 @@
 pub mod BDF;
 /// Shared opt-in cancellation signal for safe solver checkpoints.
 pub mod cancellation;
+/// Shared component-wise hard bounds for IVP states.
+pub mod ivp_constraints;
+pub mod ivp_events;
 pub use cancellation::CancellationToken;
 /// Shared opt-in logging policy and timestamped file sink for numerical solvers.
 pub mod logging;

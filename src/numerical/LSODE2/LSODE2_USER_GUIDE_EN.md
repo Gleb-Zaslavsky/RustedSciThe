@@ -1,5 +1,19 @@
 # LSODE2 in RustedSciThe: user guide
 
+## Native output sampling
+
+Optional uniform or explicit output points can be configured with
+`Lsode2ProblemConfig::with_sample_grid` or `Lsode2Solver::with_sample_grid`.
+The accepted-step NativeSolve route evaluates them with its Adams/BDF
+Nordsieck polynomial. The ordinary accepted-step trajectory is unchanged and
+remains available from `get_result_ref`; `sampled_result_ref` exposes the
+separate sampled arrays. If an event or stop condition ends the solve early,
+only requested points reached by that endpoint are returned. Bridge and probe
+execution reject sampling instead of silently substituting linear output.
+
+Sampling does not alter step selection or callback counters. With no grid set,
+the native loop creates no sampling buffers.
+
 For named `Expr` aliases expanded before solver preparation, see the shared
 [symbolic substitutions guide](../StiffAPI/SYMBOLIC_SUBSTITUTIONS_GUIDE_EN.md).
 
@@ -14,6 +28,27 @@ safe cancellation checkpoint and labels the snapshot route accordingly. A
 cancelled attempt is not published as a successful result; an earlier
 successful result remains available. Ordinary `solve()` has no cancellation
 polling or cancellation-only snapshot copies.
+
+## Hard state bounds
+
+LSODE2 can enforce optional per-component hard bounds. Configure them before
+`prepare()`; bounds apply to the initial state, callback trial states, and
+accepted native/bridge states. The solver does not clip or project an invalid
+state: it returns a typed `StateBoundViolation` and leaves the failed attempt
+unpublished.
+
+```rust
+let bounds = IvpStateBounds::try_new(
+    vec![Some(0.0), None],
+    vec![Some(1.0), Some(10.0)],
+)?;
+solver.try_set_state_bounds(Some(bounds))?;
+solver.prepare()?;
+solver.solve()?;
+```
+
+In Python, `solver.set_state_bounds(lower, upper)` takes one entry per state;
+use `None` for an unbounded side. This setter is also pre-`prepare` only.
 
 This guide is written for a Rust developer who opens LSODE2 for the first time and wants to move quickly from “what is this solver?” to a practical, reproducible configuration. We will not only list options, but explain why those options exist, what trade-offs they encode, and when one route is better than another.
 

@@ -2,6 +2,7 @@ use super::*;
 use crate::numerical::BDF::common::{
     ArgumentValidationError, check_arguments, scale_func, select_initial_step,
 };
+use crate::numerical::ivp_constraints::IvpStateBounds;
 
 #[test]
 fn common_argument_validation_returns_typed_errors() {
@@ -493,11 +494,160 @@ fn newton_iteration_count_includes_rate_divergence_check() {
         false,
         &mut Default::default(),
         &mut workspace,
+        None,
     )
     .unwrap();
 
     assert!(!result.converged);
     assert_eq!(result.iterations, 2);
+}
+
+#[test]
+fn bdf_hard_bounds_reject_initial_state_before_callback() {
+    let callback_calls = Rc::new(Cell::new(0));
+    let callback_calls_rhs = Rc::clone(&callback_calls);
+    let mut solver = BDF::new();
+    let bounds = IvpStateBounds::try_new(vec![Some(0.0)], vec![Some(1.0)]).unwrap();
+
+    let error = solver
+        .try_set_initial_with_jacobian_source_and_state_bounds(
+            Box::new(move |_, y| {
+                callback_calls_rhs.set(callback_calls_rhs.get() + 1);
+                y.clone()
+            }),
+            0.0,
+            DVector::from_element(1, 1.1),
+            1.0,
+            0.1,
+            NumberOrVec::Number(1e-6),
+            NumberOrVec::Number(1e-8),
+            BdfJacobianSource::FiniteDifference,
+            None,
+            false,
+            Some(0.01),
+            &bounds,
+        )
+        .expect_err("initial condition outside bounds must be rejected");
+
+    let BdfConfigurationError::StateBoundViolation(violation) = error else {
+        panic!("expected typed state-bound failure, got {error:?}");
+    };
+    assert_eq!(violation.component(), 0);
+    assert_eq!(violation.value(), 1.1);
+    assert_eq!(callback_calls.get(), 0);
+}
+
+#[test]
+fn bdf_hard_bounds_reject_automatic_initial_step_probe_before_callback() {
+    let callback_calls = Rc::new(Cell::new(0));
+    let callback_calls_rhs = Rc::clone(&callback_calls);
+    let mut solver = BDF::new();
+    let bounds = IvpStateBounds::try_new(vec![None], vec![Some(1.0)]).unwrap();
+
+    let error = solver
+        .try_set_initial_with_jacobian_source_and_state_bounds(
+            Box::new(move |_, y| {
+                callback_calls_rhs.set(callback_calls_rhs.get() + 1);
+                y.clone()
+            }),
+            0.0,
+            DVector::from_element(1, 1.0),
+            0.1,
+            0.01,
+            NumberOrVec::Number(1e-6),
+            NumberOrVec::Number(1e-8),
+            BdfJacobianSource::Constant(BdfJacobian::from_dense(DMatrix::from_element(1, 1, 1.0))),
+            None,
+            false,
+            None,
+            &bounds,
+        )
+        .expect_err("automatic initial-step probe crosses the upper bound");
+
+    let BdfConfigurationError::StateBoundViolation(violation) = error else {
+        panic!("expected typed initial-step bound failure, got {error:?}");
+    };
+    assert!(violation.value() > 1.0);
+    assert_eq!(
+        callback_calls.get(),
+        1,
+        "only the valid initial RHS may run"
+    );
+}
+
+#[test]
+fn bdf_hard_bounds_reject_finite_difference_probe_before_rhs_callback() {
+    let callback_calls = Rc::new(Cell::new(0));
+    let callback_calls_rhs = Rc::clone(&callback_calls);
+    let mut solver = BDF::new();
+    let bounds = IvpStateBounds::try_new(vec![None], vec![Some(1.0)]).unwrap();
+
+    let error = solver
+        .try_set_initial_with_jacobian_source_and_state_bounds(
+            Box::new(move |_, y| {
+                callback_calls_rhs.set(callback_calls_rhs.get() + 1);
+                DVector::from_element(1, y[0])
+            }),
+            0.0,
+            DVector::from_element(1, 1.0),
+            0.1,
+            0.01,
+            NumberOrVec::Number(1e-6),
+            NumberOrVec::Number(1e-8),
+            BdfJacobianSource::FiniteDifference,
+            None,
+            false,
+            Some(0.01),
+            &bounds,
+        )
+        .expect_err("forward-difference probe crosses the upper bound");
+
+    let BdfConfigurationError::StateBoundViolation(violation) = error else {
+        panic!("expected typed finite-difference bound failure, got {error:?}");
+    };
+    assert!(violation.value() > 1.0);
+    assert_eq!(
+        callback_calls.get(),
+        1,
+        "only the valid initial RHS may run"
+    );
+}
+
+#[test]
+fn bdf_hard_bounds_abort_newton_before_evaluating_updated_invalid_state() {
+    let bounds = IvpStateBounds::try_new(vec![Some(0.0)], vec![Some(0.5)]).unwrap();
+    let rhs_calls = Cell::new(0);
+    let mut workspace = NewtonWorkspace::new(1);
+    let error = match solve_bdf_system(
+        |_, y| {
+            rhs_calls.set(rhs_calls.get() + 1);
+            DVector::from_element(1, 1.0 - y[0])
+        },
+        0.0,
+        &DVector::zeros(1),
+        1.0,
+        &DVector::zeros(1),
+        &FixedCorrection,
+        &DVector::from_element(1, 1.0),
+        1e-8,
+        false,
+        &mut Default::default(),
+        &mut workspace,
+        Some(&bounds),
+    ) {
+        Ok(_) => panic!("Newton update beyond the bound must abort immediately"),
+        Err(error) => error,
+    };
+
+    let BdfStepError::StateBoundViolation(violation) = error else {
+        panic!("expected typed Newton bound failure, got {error:?}");
+    };
+    assert_eq!(violation.value(), 1.0);
+    assert_eq!(
+        rhs_calls.get(),
+        1,
+        "invalid updated Newton state must not reach RHS"
+    );
 }
 
 struct FailFirstSolveBackend {
@@ -723,6 +873,193 @@ fn configured_max_step_caps_the_first_accepted_step() {
 
     assert!(accepted, "unexpected step failure: {error:?}");
     assert_eq!(solver.t, 0.025);
+}
+
+#[test]
+fn bdf_dense_output_matches_accepted_endpoints_and_linear_reference() {
+    let mut solver = BDF::new();
+    solver.set_initial(
+        Box::new(|_, y| DVector::from_element(y.len(), -y[0])),
+        0.0,
+        DVector::from_element(1, 1.0),
+        1.0,
+        0.1,
+        NumberOrVec::Number(1e-6),
+        NumberOrVec::Number(1e-8),
+        Some(Box::new(|_, _| DMatrix::from_element(1, 1, -1.0))),
+        None,
+        false,
+        Some(0.2),
+    );
+    for _ in 0..16 {
+        if solver.t >= solver.t_bound {
+            break;
+        }
+        let (accepted, error) = solver._step_impl();
+        assert!(accepted, "unexpected BDF step failure: {error:?}");
+    }
+    assert!(
+        solver.order > 1,
+        "fixture should exercise an elevated BDF order"
+    );
+    let (start, end) = solver.last_accepted_step_interval().unwrap();
+    let mut output = [0.0];
+
+    solver
+        .evaluate_last_accepted_step_into(start, &mut output)
+        .unwrap();
+    assert!((output[0] - (-start).exp()).abs() <= 1e-4);
+    solver
+        .evaluate_last_accepted_step_into((start + end) * 0.5, &mut output)
+        .unwrap();
+    assert!((output[0] - (-0.5 * (start + end)).exp()).abs() <= 1e-4);
+    solver
+        .evaluate_last_accepted_step_into(end, &mut output)
+        .unwrap();
+    assert!((output[0] - solver.y[0]).abs() <= 1e-10);
+}
+
+#[test]
+fn bdf_dense_output_tracks_accepted_intervals_across_retries_and_order_changes() {
+    let rate = 20.0;
+    let mut solver = BDF::new();
+    solver.set_operation_counters_enabled(true);
+    solver.set_initial(
+        Box::new(move |_, y| DVector::from_element(1, -rate * y[0])),
+        0.0,
+        DVector::from_element(1, 1.0),
+        0.5,
+        0.5,
+        NumberOrVec::Number(1e-7),
+        NumberOrVec::Number(1e-10),
+        Some(Box::new(move |_, _| DMatrix::from_element(1, 1, -rate))),
+        None,
+        false,
+        Some(0.5),
+    );
+
+    let mut output = [0.0];
+    for _ in 0..10_000 {
+        if solver.t >= solver.t_bound {
+            break;
+        }
+        let (accepted, error) = solver._step_impl();
+        assert!(accepted, "unexpected BDF step failure: {error:?}");
+        let (start, end) = solver
+            .last_accepted_step_interval()
+            .expect("an accepted step must have an interval");
+        let midpoint = 0.5 * (start + end);
+        solver
+            .evaluate_last_accepted_step_into(midpoint, &mut output)
+            .unwrap();
+        let expected = (-rate * midpoint).exp();
+        assert!(
+            (output[0] - expected).abs() <= 1e-4 * expected.max(1e-8),
+            "dense output mismatch at t={midpoint}: got {}, expected {expected}",
+            output[0]
+        );
+    }
+
+    let counters = solver.operation_counters();
+    assert!(solver.t >= solver.t_bound, "solver did not reach t_bound");
+    assert!(
+        counters.rejected_step_attempts > 0,
+        "fixture must exercise retry"
+    );
+    assert!(
+        counters.order_changes > 0,
+        "fixture must exercise order changes"
+    );
+}
+
+#[test]
+fn bdf_dense_output_matches_multicomponent_analytic_reference_across_retries() {
+    let rates = [1.5, 20.0];
+    let initial = [2.0, -0.5];
+    let mut solver = BDF::new();
+    solver.set_operation_counters_enabled(true);
+    solver.set_initial(
+        Box::new(move |_, y| DVector::from_vec(vec![-rates[0] * y[0], -rates[1] * y[1]])),
+        0.0,
+        DVector::from_column_slice(&initial),
+        0.5,
+        0.5,
+        NumberOrVec::Number(1e-7),
+        NumberOrVec::Number(1e-10),
+        Some(Box::new(move |_, _| {
+            DMatrix::from_diagonal(&DVector::from_vec(vec![-rates[0], -rates[1]]))
+        })),
+        None,
+        false,
+        Some(0.5),
+    );
+
+    let mut output = [0.0; 2];
+    for _ in 0..10_000 {
+        if solver.t >= solver.t_bound {
+            break;
+        }
+        let (accepted, error) = solver._step_impl();
+        assert!(accepted, "unexpected BDF step failure: {error:?}");
+        let (start, end) = solver
+            .last_accepted_step_interval()
+            .expect("an accepted step must have an interval");
+        for fraction in [0.25, 0.5, 0.75] {
+            let time = start + fraction * (end - start);
+            solver
+                .evaluate_last_accepted_step_into(time, &mut output)
+                .unwrap();
+            for component in 0..initial.len() {
+                let expected = initial[component] * (-rates[component] * time).exp();
+                let tolerance = 2e-5 * expected.abs().max(1e-8) + 2e-10;
+                assert!(
+                    (output[component] - expected).abs() <= tolerance,
+                    "component {component} dense output at t={time}: got {}, expected {expected}, tolerance {tolerance}",
+                    output[component]
+                );
+            }
+        }
+    }
+
+    let counters = solver.operation_counters();
+    assert!(solver.t >= solver.t_bound, "solver did not reach t_bound");
+    assert!(
+        counters.rejected_step_attempts > 0,
+        "fixture must exercise retry"
+    );
+    assert!(
+        counters.order_changes > 0,
+        "fixture must exercise order changes"
+    );
+}
+
+#[test]
+fn bdf_dense_output_rejects_missing_step_and_invalid_buffer() {
+    let mut solver = BDF::new();
+    let mut output = [0.0];
+    assert_eq!(
+        solver.evaluate_last_accepted_step_into(0.0, &mut output),
+        Err(BdfDenseOutputError::NoAcceptedStep)
+    );
+    solver.set_initial(
+        Box::new(|_, y| DVector::zeros(y.len())),
+        0.0,
+        DVector::from_vec(vec![1.0]),
+        1.0,
+        0.1,
+        NumberOrVec::Number(1e-6),
+        NumberOrVec::Number(1e-8),
+        Some(Box::new(|_, _| DMatrix::zeros(1, 1))),
+        None,
+        false,
+        Some(0.1),
+    );
+    let (accepted, error) = solver._step_impl();
+    assert!(accepted, "unexpected BDF step failure: {error:?}");
+    assert!(matches!(
+        solver.evaluate_last_accepted_step_into(0.05, &mut []),
+        Err(BdfDenseOutputError::OutputDimension { .. })
+    ));
 }
 
 #[test]
@@ -1311,6 +1648,7 @@ fn finite_difference_jacobian_scales_steps_per_component() {
         &f0,
         &NumberOrVec::Vec(vec![1e-14, 1e-8]),
         None,
+        None,
     )
     .unwrap();
 
@@ -1340,7 +1678,7 @@ fn finite_difference_jacobian_increases_factor_when_signal_is_near_roundoff() {
     let fun = |_, y: &DVector<f64>| DVector::from_element(1, 1e8 + y[0]);
     let f0 = fun(0.0, &y);
     let result =
-        finite_difference_jacobian_rhs(&fun, 0.0, &y, &f0, &NumberOrVec::Number(1e-8), None)
+        finite_difference_jacobian_rhs(&fun, 0.0, &y, &f0, &NumberOrVec::Number(1e-8), None, None)
             .unwrap();
 
     assert!(

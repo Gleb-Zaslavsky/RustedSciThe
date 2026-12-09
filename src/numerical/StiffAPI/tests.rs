@@ -26,6 +26,1314 @@ fn family_types_are_available_from_the_stiff_api_boundary() {
 }
 
 #[test]
+fn stiff_api_radau_events_survive_parameter_rebind_and_localize_terminal_root() {
+    use crate::numerical::Radau::api::{RadauConfig, RadauProblem};
+    use crate::numerical::ivp_events::{IvpEventDefinition, IvpEventDirection, IvpEventOptions};
+
+    let problem = RadauProblem::new(vec![Expr::parse_expression("rate")], vec!["y".into()], "t")
+        .with_parameter_names(vec!["rate".into(), "threshold".into()]);
+    let mut solver = StiffSolverRequest::Radau {
+        problem,
+        config: RadauConfig {
+            t_bound: 1.0,
+            first_step: Some(0.7),
+            max_step: 1.0,
+            ..RadauConfig::default()
+        },
+        initial_state: vec![0.0],
+        parameters: vec![1.0, 0.4],
+    }
+    .prepare(None)
+    .unwrap();
+    solver
+        .try_set_events(
+            vec![IvpEventDefinition::new(
+                "threshold",
+                Expr::parse_expression("y-threshold"),
+                IvpEventDirection::Rising,
+                true,
+            )],
+            IvpEventOptions::try_new(1e-10, 64, 4).unwrap(),
+        )
+        .unwrap();
+
+    let attempt = solver.try_solve_with_parameter_values_in_interval_and_events_report(
+        0.1,
+        DVector::from_element(1, 0.0),
+        0.8,
+        DVector::from_vec(vec![1.0, 0.3]),
+    );
+    let solve_id = attempt.report.solve_id;
+    let occurrences = attempt.event_occurrences.unwrap();
+    assert_eq!(occurrences.len(), 1);
+    assert_eq!(occurrences[0].id, "threshold");
+    let outcome = attempt.report.result.unwrap();
+    let StiffSolveOutcome::Radau(solution) = outcome else {
+        panic!("expected Radau outcome")
+    };
+    let (times, states) = solution.output_trajectory().unwrap();
+    assert!((times[times.len() - 1] - 0.4).abs() <= 1e-9);
+    assert!((states[(0, states.ncols() - 1)] - 0.3).abs() <= 1e-9);
+    let PreparedStiffSolver::Radau(prepared) = &mut solver else {
+        panic!("expected prepared Radau route")
+    };
+    assert_eq!(prepared.parameters, vec![1.0, 0.3]);
+    assert_eq!(prepared.solver().config().t0, 0.1);
+    assert_eq!(prepared.solver().config().t_bound, 0.8);
+
+    let failed_attempt = solver.try_solve_with_parameter_values_in_interval_and_events_report(
+        2.0,
+        DVector::from_element(1, 0.0),
+        3.0,
+        DVector::from_vec(vec![1.0]),
+    );
+    assert_ne!(failed_attempt.report.solve_id, solve_id);
+    assert_eq!(failed_attempt.event_occurrences.unwrap(), Vec::new());
+    assert!(matches!(
+        failed_attempt.report.result,
+        Err(StiffAttemptError::Solve(StiffSolveError::Radau(_)))
+    ));
+    let PreparedStiffSolver::Radau(prepared) = &solver else {
+        panic!("expected prepared Radau route")
+    };
+    assert_eq!(prepared.parameters, vec![1.0, 0.3]);
+    assert_eq!(prepared.initial_state, vec![0.0]);
+    assert_eq!(prepared.solver().config().t0, 0.1);
+    assert_eq!(prepared.solver().config().t_bound, 0.8);
+
+    let invalid_interval_attempt = solver
+        .try_solve_with_parameter_values_in_interval_and_events_report(
+            2.0,
+            DVector::from_element(1, 0.0),
+            2.0,
+            DVector::from_vec(vec![1.0, 0.3]),
+        );
+    assert_ne!(
+        invalid_interval_attempt.report.solve_id,
+        failed_attempt.report.solve_id
+    );
+    assert_eq!(
+        invalid_interval_attempt.event_occurrences.unwrap(),
+        Vec::new()
+    );
+    assert!(invalid_interval_attempt.report.result.is_err());
+    let PreparedStiffSolver::Radau(prepared) = &solver else {
+        panic!("expected prepared Radau route")
+    };
+    assert_eq!(prepared.solver().config().t0, 0.1);
+    assert_eq!(prepared.solver().config().t_bound, 0.8);
+}
+
+#[test]
+fn terminal_event_segments_reuse_prepared_callbacks_across_all_stiff_routes() {
+    use crate::numerical::BE::BeSolverOptions;
+    use crate::numerical::Radau::api::{RadauConfig, RadauProblem};
+    use crate::numerical::ivp_events::{IvpEventDefinition, IvpEventDirection, IvpEventOptions};
+
+    let rhs = vec![Expr::parse_expression("rate")];
+    let state_names = vec!["y".to_string()];
+    let parameter_names = vec!["rate".to_string(), "threshold".to_string()];
+    let initial_state = DVector::from_element(1, 0.0);
+    let initial_parameters = DVector::from_vec(vec![1.0, 0.4]);
+
+    let bdf = BdfSolverOptions::for_bdf(
+        rhs.clone(),
+        state_names.clone(),
+        "t".into(),
+        0.0,
+        initial_state.clone(),
+        1.2,
+        0.1,
+        1e-8,
+        1e-10,
+        None,
+        false,
+        Some(0.1),
+    )
+    .with_equation_parameters(parameter_names.clone())
+    .with_equation_parameter_values(initial_parameters.clone());
+    let be = BeSolverOptions::new(
+        rhs.clone(),
+        state_names.clone(),
+        "t".into(),
+        1e-10,
+        20,
+        Some(0.05),
+        0.0,
+        1.2,
+        initial_state.clone(),
+    );
+    let radau = RadauProblem::new(rhs.clone(), state_names.clone(), "t")
+        .with_parameter_names(parameter_names.clone());
+    let mut lsode2 = Lsode2ProblemConfig::new(
+        rhs,
+        state_names,
+        "t".into(),
+        0.0,
+        initial_state.clone(),
+        1.2,
+        0.1,
+        1e-8,
+        1e-10,
+    )
+    .with_equation_parameters(parameter_names)
+    .with_equation_parameter_values(initial_parameters.clone());
+    lsode2.first_step = Some(0.1);
+
+    let requests = vec![
+        StiffSolverRequest::Bdf { options: bdf },
+        StiffSolverRequest::BackwardEuler {
+            options: be,
+            equation_parameters: vec!["rate".into(), "threshold".into()],
+            parameter_values: initial_parameters.as_slice().to_vec(),
+        },
+        StiffSolverRequest::Radau {
+            problem: radau,
+            config: RadauConfig {
+                t_bound: 1.2,
+                first_step: Some(0.1),
+                max_step: 0.1,
+                ..RadauConfig::default()
+            },
+            initial_state: vec![0.0],
+            parameters: initial_parameters.as_slice().to_vec(),
+        },
+        StiffSolverRequest::Lsode2 {
+            config: lsode2,
+            logging_level: None,
+        },
+    ];
+    let events = || {
+        vec![IvpEventDefinition::new(
+            "threshold",
+            Expr::parse_expression("y-threshold"),
+            IvpEventDirection::Rising,
+            true,
+        )]
+    };
+    let event_options = IvpEventOptions::try_new(1e-9, 64, 4).unwrap();
+
+    for request in requests {
+        let mut prepared = request.prepare(None).unwrap();
+        prepared
+            .try_set_events(events(), event_options)
+            .unwrap_or_else(|error| panic!("{:?} event setup failed: {error}", prepared.kind()));
+
+        let first = prepared.try_solve_with_events_report(None);
+        let first_id = first.report.solve_id;
+        assert!(first.report.result.is_ok(), "{:?}", prepared.kind());
+        assert_eq!(
+            first.termination,
+            Some(StiffAttemptTermination::TerminalEvent),
+            "{:?}",
+            prepared.kind()
+        );
+        let first_events = first.event_occurrences.unwrap();
+        assert_eq!(first_events.len(), 1, "{:?}", prepared.kind());
+        assert_eq!(first_events[0].id, "threshold");
+        assert!(
+            (first_events[0].time - 0.4).abs() <= 2e-7,
+            "{:?}",
+            prepared.kind()
+        );
+        assert!(
+            (first_events[0].state[0] - 0.4).abs() <= 2e-7,
+            "{:?}",
+            prepared.kind()
+        );
+
+        let second = prepared.try_solve_with_parameter_values_in_interval_and_events_report(
+            first_events[0].time,
+            DVector::from_vec(first_events[0].state.clone()),
+            1.2,
+            DVector::from_vec(vec![0.5, 0.7]),
+        );
+        assert_ne!(second.report.solve_id, first_id, "{:?}", prepared.kind());
+        assert!(second.report.result.is_ok(), "{:?}", prepared.kind());
+        assert_eq!(
+            second.termination,
+            Some(StiffAttemptTermination::TerminalEvent),
+            "{:?}",
+            prepared.kind()
+        );
+        let second_events = second.event_occurrences.unwrap();
+        assert_eq!(second_events.len(), 1, "{:?}", prepared.kind());
+        assert_eq!(second_events[0].id, "threshold");
+        assert!(
+            (second_events[0].time - 1.0).abs() <= 2e-7,
+            "{:?}",
+            prepared.kind()
+        );
+        assert!(
+            (second_events[0].state[0] - 0.7).abs() <= 2e-7,
+            "{:?}",
+            prepared.kind()
+        );
+    }
+}
+
+#[test]
+fn transactional_segments_publish_only_success_and_retry_from_committed_event_state() {
+    use crate::numerical::ivp_events::{IvpEventDefinition, IvpEventDirection, IvpEventOptions};
+
+    let initial_parameters = DVector::from_vec(vec![1.0, 0.4]);
+    let options = BdfSolverOptions::for_bdf(
+        vec![Expr::parse_expression("rate")],
+        vec!["y".into()],
+        "t".into(),
+        0.0,
+        DVector::from_element(1, 0.0),
+        1.2,
+        0.1,
+        1e-8,
+        1e-10,
+        None,
+        false,
+        Some(0.1),
+    )
+    .with_equation_parameters(vec!["rate".into(), "threshold".into()])
+    .with_equation_parameter_values(initial_parameters.clone());
+    let mut prepared = StiffSolverRequest::Bdf { options }
+        .prepare(None)
+        .expect("BDF callback graph should prepare once");
+    prepared
+        .try_set_events(
+            vec![IvpEventDefinition::new(
+                "threshold",
+                Expr::parse_expression("y-threshold"),
+                IvpEventDirection::Rising,
+                true,
+            )],
+            IvpEventOptions::try_new(1e-10, 64, 4).unwrap(),
+        )
+        .unwrap();
+    let mut session = StiffSegmentSession::new(
+        prepared,
+        0.0,
+        DVector::from_element(1, 0.0),
+        initial_parameters.clone(),
+    )
+    .unwrap();
+
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let before_start = session.try_advance(1.2, initial_parameters.clone(), Some(cancelled));
+    assert!(matches!(
+        before_start.result,
+        Err(StiffAttemptError::Cancelled(
+            StiffCancellationError::BeforeStart {
+                solver: StiffSolverKind::Bdf
+            }
+        ))
+    ));
+    assert_eq!(
+        before_start.cancellation,
+        StiffCancellationDisposition::CancelledBeforeStart
+    );
+    assert!(session.last_committed_solution().is_none());
+    assert_eq!(session.committed_parameter_values(), &initial_parameters);
+
+    let first = session.try_advance(1.2, initial_parameters.clone(), None);
+    let first_id = first.solve_id;
+    assert!(first.result.is_ok(), "first segment: {:?}", first.result);
+    let first_events = first.event_occurrences.unwrap();
+    assert_eq!(first_events.len(), 1);
+    assert!((first_events[0].time - 0.4).abs() <= 2e-7);
+    let committed_before_failure = session.last_committed_solution().unwrap().clone();
+    let committed_endpoint = first_events[0].time;
+
+    let failed = session.try_advance(1.2, DVector::from_vec(vec![f64::NAN, 0.7]), None);
+    assert_ne!(failed.solve_id, first_id);
+    assert!(failed.result.is_err());
+    assert_eq!(
+        session.last_committed_solution(),
+        Some(&committed_before_failure),
+        "failed candidate must not replace the published trajectory"
+    );
+    assert_eq!(session.committed_parameter_values(), &initial_parameters);
+    assert!(failed.partial_trajectory.as_ref().is_none_or(|partial| {
+        partial.solve_id == failed.solve_id && partial.axis[0] >= committed_endpoint - 1e-8
+    }));
+
+    let retry = session.try_advance(1.2, DVector::from_vec(vec![0.5, 0.7]), None);
+    assert_ne!(retry.solve_id, failed.solve_id);
+    assert!(retry.result.is_ok(), "retry: {:?}", retry.result);
+    assert_eq!(session.committed_parameter_values().as_slice(), &[0.5, 0.7]);
+    let committed = session.last_committed_solution().unwrap();
+    assert!((committed.x_mesh[0] - committed_endpoint).abs() <= 2e-7);
+    assert!((committed.x_mesh[committed.x_mesh.len() - 1] - 1.0).abs() <= 2e-7);
+    let retry_events = retry.event_occurrences.unwrap();
+    assert_eq!(retry_events.len(), 1);
+    assert!((retry_events[0].time - 1.0).abs() <= 2e-7);
+    assert_eq!(
+        session.committed_event_occurrences().unwrap(),
+        retry_events.as_slice()
+    );
+    session.clear_events();
+    assert_eq!(
+        session.committed_event_occurrences().unwrap(),
+        retry_events.as_slice(),
+        "disabling future monitoring must not erase committed event data"
+    );
+}
+
+#[test]
+fn transactional_failure_then_retry_is_isolated_across_all_stiff_routes() {
+    use crate::numerical::BE::BeSolverOptions;
+    use crate::numerical::Radau::api::{RadauConfig, RadauProblem};
+    use crate::numerical::ivp_events::{IvpEventDefinition, IvpEventDirection, IvpEventOptions};
+
+    let rhs = vec![Expr::parse_expression("1/(2-rate)")];
+    let state_names = vec!["y".to_string()];
+    let parameter_names = vec!["rate".to_string(), "threshold".to_string()];
+    let initial_state = DVector::from_element(1, 0.0);
+    let initial_parameters = DVector::from_vec(vec![1.0, 0.4]);
+    let bdf = BdfSolverOptions::for_bdf(
+        rhs.clone(),
+        state_names.clone(),
+        "t".into(),
+        0.0,
+        initial_state.clone(),
+        1.2,
+        0.1,
+        1e-8,
+        1e-10,
+        None,
+        false,
+        Some(0.1),
+    )
+    .with_equation_parameters(parameter_names.clone())
+    .with_equation_parameter_values(initial_parameters.clone());
+    let be = BeSolverOptions::new(
+        rhs.clone(),
+        state_names.clone(),
+        "t".into(),
+        1e-10,
+        20,
+        Some(0.05),
+        0.0,
+        1.2,
+        initial_state.clone(),
+    );
+    let radau = RadauProblem::new(rhs.clone(), state_names.clone(), "t")
+        .with_parameter_names(parameter_names.clone());
+    let mut lsode2 = Lsode2ProblemConfig::new(
+        rhs,
+        state_names,
+        "t".into(),
+        0.0,
+        initial_state.clone(),
+        1.2,
+        0.1,
+        1e-8,
+        1e-10,
+    )
+    .with_equation_parameters(parameter_names)
+    .with_equation_parameter_values(initial_parameters.clone());
+    lsode2.first_step = Some(0.1);
+
+    let requests = vec![
+        StiffSolverRequest::Bdf { options: bdf },
+        StiffSolverRequest::BackwardEuler {
+            options: be,
+            equation_parameters: vec!["rate".into(), "threshold".into()],
+            parameter_values: initial_parameters.as_slice().to_vec(),
+        },
+        StiffSolverRequest::Radau {
+            problem: radau,
+            config: RadauConfig {
+                t_bound: 1.2,
+                first_step: Some(0.1),
+                max_step: 0.1,
+                ..RadauConfig::default()
+            },
+            initial_state: vec![0.0],
+            parameters: initial_parameters.as_slice().to_vec(),
+        },
+        StiffSolverRequest::Lsode2 {
+            config: lsode2,
+            logging_level: None,
+        },
+    ];
+    let event_options = IvpEventOptions::try_new(1e-9, 64, 4).unwrap();
+
+    for request in requests {
+        let mut prepared = request.prepare(None).unwrap();
+        let kind = prepared.kind();
+        prepared
+            .try_set_events(
+                vec![IvpEventDefinition::new(
+                    "threshold",
+                    Expr::parse_expression("y-threshold"),
+                    IvpEventDirection::Rising,
+                    true,
+                )],
+                event_options,
+            )
+            .unwrap_or_else(|error| panic!("{kind:?} event preparation failed: {error}"));
+        let mut session = StiffSegmentSession::new(
+            prepared,
+            0.0,
+            initial_state.clone(),
+            initial_parameters.clone(),
+        )
+        .unwrap();
+
+        let first = session.try_advance(1.2, initial_parameters.clone(), None);
+        assert!(
+            first.result.is_ok(),
+            "{kind:?} first segment: {:?}",
+            first.result
+        );
+        let first_id = first.solve_id;
+        let first_events = first.event_occurrences.unwrap();
+        assert_eq!(first_events.len(), 1, "{kind:?}");
+        assert!((first_events[0].time - 0.4).abs() <= 2e-6, "{kind:?}");
+        let published = session.last_committed_solution().unwrap().clone();
+        let cancelled_token = CancellationToken::new();
+        cancelled_token.cancel();
+        let cancelled = session.try_advance(
+            1.2,
+            DVector::from_vec(vec![0.25, 0.6]),
+            Some(cancelled_token),
+        );
+        assert_ne!(cancelled.solve_id, first_id, "{kind:?}");
+        assert!(matches!(
+            cancelled.result,
+            Err(StiffAttemptError::Cancelled(
+                StiffCancellationError::BeforeStart { .. }
+            ))
+        ));
+        assert_eq!(
+            session.last_committed_solution(),
+            Some(&published),
+            "{kind:?} pre-cancelled rebind changed committed output"
+        );
+        assert_eq!(
+            session.committed_parameter_values(),
+            &initial_parameters,
+            "{kind:?}"
+        );
+        assert_eq!(
+            session.committed_event_occurrences().unwrap(),
+            first_events.as_slice(),
+            "{kind:?} pre-cancelled rebind changed committed events"
+        );
+
+        let failed = session.try_advance(1.2, DVector::from_vec(vec![2.0, 0.7]), None);
+        assert_ne!(failed.solve_id, first_id, "{kind:?}");
+        assert!(
+            failed.result.is_err(),
+            "{kind:?} domain-failing candidate unexpectedly succeeded"
+        );
+        assert_eq!(
+            session.last_committed_solution(),
+            Some(&published),
+            "{kind:?}"
+        );
+        assert_eq!(
+            session.committed_parameter_values(),
+            &initial_parameters,
+            "{kind:?}"
+        );
+        if let Some(partial) = &failed.partial_trajectory {
+            assert_eq!(partial.solve_id, failed.solve_id, "{kind:?}");
+            assert!(partial.axis[0] >= first_events[0].time - 2e-6, "{kind:?}");
+        }
+
+        let retry = session.try_advance(1.2, DVector::from_vec(vec![0.5, 0.7]), None);
+        assert_ne!(retry.solve_id, failed.solve_id, "{kind:?}");
+        assert!(retry.result.is_ok(), "{kind:?} retry: {:?}", retry.result);
+        let retry_events = retry.event_occurrences.unwrap();
+        assert_eq!(retry_events.len(), 1, "{kind:?}");
+        let expected_retry_event_time = 0.4 + (0.7 - 0.4) / (1.0 / (2.0 - 0.5));
+        assert!(
+            (retry_events[0].time - expected_retry_event_time).abs() <= 3e-6,
+            "{kind:?}"
+        );
+        assert_eq!(
+            session.committed_event_occurrences().unwrap(),
+            retry_events.as_slice()
+        );
+        assert_eq!(session.committed_parameter_values().as_slice(), &[0.5, 0.7]);
+        let committed = session.last_committed_solution().unwrap();
+        assert!(
+            (committed.x_mesh[committed.x_mesh.len() - 1] - expected_retry_event_time).abs()
+                <= 3e-6,
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
+fn transactional_segments_preserve_commit_on_inflight_cancellation_all_routes() {
+    use crate::numerical::BE::BeSolverOptions;
+    use crate::numerical::Radau::api::{RadauConfig, RadauProblem};
+
+    let rhs = vec![Expr::parse_expression("rate")];
+    let state_names = vec!["y".to_string()];
+    let parameter_names = vec!["rate".to_string()];
+    let initial_state = DVector::from_element(1, 0.0);
+    let initial_parameters = DVector::from_element(1, 1.0);
+    let bdf = BdfSolverOptions::for_bdf(
+        rhs.clone(),
+        state_names.clone(),
+        "t".into(),
+        0.0,
+        initial_state.clone(),
+        0.3,
+        0.01,
+        1e-8,
+        1e-10,
+        None,
+        false,
+        Some(0.01),
+    )
+    .with_equation_parameters(parameter_names.clone())
+    .with_equation_parameter_values(initial_parameters.clone());
+    let be = BeSolverOptions::new(
+        rhs.clone(),
+        state_names.clone(),
+        "t".into(),
+        1e-10,
+        20,
+        Some(0.01),
+        0.0,
+        0.3,
+        initial_state.clone(),
+    );
+    let radau = RadauProblem::new(rhs.clone(), state_names.clone(), "t")
+        .with_parameter_names(parameter_names.clone());
+    let mut lsode2 = Lsode2ProblemConfig::new(
+        rhs,
+        state_names,
+        "t".into(),
+        0.0,
+        initial_state.clone(),
+        0.3,
+        0.01,
+        1e-8,
+        1e-10,
+    )
+    .with_equation_parameters(parameter_names)
+    .with_equation_parameter_values(initial_parameters.clone());
+    lsode2.first_step = Some(0.01);
+
+    let requests = vec![
+        StiffSolverRequest::Bdf { options: bdf },
+        StiffSolverRequest::BackwardEuler {
+            options: be,
+            equation_parameters: vec!["rate".into()],
+            parameter_values: initial_parameters.as_slice().to_vec(),
+        },
+        StiffSolverRequest::Radau {
+            problem: radau,
+            config: RadauConfig {
+                t_bound: 0.3,
+                first_step: Some(0.01),
+                max_step: 0.01,
+                ..RadauConfig::default()
+            },
+            initial_state: vec![0.0],
+            parameters: initial_parameters.as_slice().to_vec(),
+        },
+        StiffSolverRequest::Lsode2 {
+            config: lsode2,
+            logging_level: None,
+        },
+    ];
+    let polls_after_first_accepted_step = [4, 5, 6, 5];
+
+    for (request, poll) in requests.into_iter().zip(polls_after_first_accepted_step) {
+        let prepared = request.prepare(None).unwrap();
+        let kind = prepared.kind();
+        let mut session = StiffSegmentSession::new(
+            prepared,
+            0.0,
+            initial_state.clone(),
+            initial_parameters.clone(),
+        )
+        .unwrap();
+        let first = session.try_advance(0.123, initial_parameters.clone(), None);
+        assert!(first.result.is_ok(), "{kind:?}: {:?}", first.result);
+        assert_eq!(
+            first.termination,
+            Some(StiffAttemptTermination::TimeBoundReached),
+            "{kind:?}"
+        );
+        let published = session.last_committed_solution().unwrap().clone();
+        let published_parameters = session.committed_parameter_values().clone();
+
+        let token = CancellationToken::new();
+        token.cancel_on_nth_poll_for_test(poll);
+        let cancelled = session.try_advance(0.223, DVector::from_element(1, 2.0), Some(token));
+        assert!(
+            matches!(cancelled.result, Err(StiffAttemptError::Cancelled(_))),
+            "{kind:?}: {:?}",
+            cancelled.result
+        );
+        assert_eq!(
+            cancelled.cancellation,
+            StiffCancellationDisposition::ObservedBySolver,
+            "{kind:?}"
+        );
+        let partial = cancelled
+            .partial_trajectory
+            .as_ref()
+            .expect("in-flight cancellation retains diagnostic progress");
+        assert_eq!(partial.solve_id, cancelled.solve_id, "{kind:?}");
+        assert!(partial.accepted_steps.unwrap_or_default() > 0, "{kind:?}");
+        assert_eq!(
+            session.last_committed_solution(),
+            Some(&published),
+            "{kind:?}"
+        );
+        assert_eq!(session.committed_parameter_values(), &published_parameters);
+
+        let retry = session.retry_committed(0.223, None);
+        assert!(retry.result.is_ok(), "{kind:?}: {:?}", retry.result);
+        assert_eq!(
+            retry.termination,
+            Some(StiffAttemptTermination::TimeBoundReached),
+            "{kind:?}"
+        );
+        assert_eq!(session.committed_parameter_values(), &published_parameters);
+        let committed = session.last_committed_solution().unwrap();
+        assert!(
+            (committed.x_mesh[committed.x_mesh.len() - 1] - 0.223).abs() <= 0.01,
+            "{kind:?}: terminal time was {}",
+            committed.x_mesh[committed.x_mesh.len() - 1]
+        );
+        assert!(
+            (committed.values[(committed.values.nrows() - 1, 0)]
+                - committed.x_mesh[committed.x_mesh.len() - 1])
+                .abs()
+                <= 2e-7,
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
+fn stiff_api_preserves_lsode2_native_sample_grid_and_dense_output() {
+    use crate::numerical::interpolation::trajectory_sampling::SampleGrid;
+
+    let grid = SampleGrid::uniform(0.0, 1.0, 41).unwrap();
+    let config = Lsode2ProblemConfig::new(
+        vec![Expr::parse_expression("-y")],
+        vec!["y".into()],
+        "t".into(),
+        0.0,
+        DVector::from_element(1, 1.0),
+        1.0,
+        0.02,
+        1e-8,
+        1e-10,
+    )
+    .with_faithful_bdf_solve(4096, 4096)
+    .with_sample_grid(grid.clone());
+    let mut solver = StiffSolverRequest::Lsode2 {
+        config,
+        logging_level: None,
+    }
+    .prepare(None)
+    .expect("StiffAPI should preserve native LSODE2 output sampling");
+    solver.try_solve().unwrap();
+    let (times, states) = solver.as_lsode2().unwrap().sampled_result_ref().unwrap();
+    assert_eq!(times.as_slice(), grid.times());
+    assert_eq!(states.nrows(), grid.len());
+    for (&time, state) in times.iter().zip(states.column(0).iter()) {
+        assert!((*state - (-time).exp()).abs() < 3e-6);
+    }
+}
+
+#[test]
+fn stiff_api_lsode2_native_events_truncate_output_and_make_terminal_result_noncontinuable() {
+    use crate::numerical::ivp_events::{IvpEventDefinition, IvpEventDirection, IvpEventOptions};
+
+    let config = Lsode2ProblemConfig::new(
+        vec![Expr::parse_expression("-y")],
+        vec!["y".into()],
+        "t".into(),
+        0.0,
+        DVector::from_element(1, 1.0),
+        2.0,
+        0.2,
+        1e-8,
+        1e-10,
+    );
+    let mut solver = StiffSolverRequest::Lsode2 {
+        config,
+        logging_level: None,
+    }
+    .prepare(None)
+    .expect("native LSODE2 route should prepare");
+    solver
+        .try_set_events(
+            vec![IvpEventDefinition::new(
+                "threshold",
+                Expr::parse_expression("y-0.4"),
+                IvpEventDirection::Falling,
+                true,
+            )],
+            IvpEventOptions::try_new(1e-10, 64, 8).unwrap(),
+        )
+        .expect("native LSODE2 should accept events");
+
+    let outcome = solver
+        .try_solve()
+        .expect("event terminal is a successful solve");
+    let StiffSolveOutcome::Lsode2(summary) = outcome else {
+        panic!("expected LSODE2 result");
+    };
+    let expected_time = 2.5_f64.ln();
+    assert_eq!(summary.status, "finished_native_terminal_event");
+    assert!((summary.final_t.unwrap() - expected_time).abs() <= 2e-6);
+    assert!((summary.final_y.as_ref().unwrap()[0] - 0.4).abs() <= 2e-8);
+    let events = solver
+        .event_occurrences()
+        .expect("configured events are visible");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].id, "threshold");
+    assert!((events[0].time - expected_time).abs() <= 2e-6);
+    let trajectory = solver.trajectory_view().unwrap();
+    assert!((trajectory.axis[trajectory.axis.len() - 1] - expected_time).abs() <= 2e-6);
+}
+
+#[test]
+fn stiff_api_lsode2_event_evaluation_failure_is_typed_and_keeps_prior_occurrences() {
+    use crate::numerical::LSODE2::Lsode2Error;
+    use crate::numerical::ivp_events::{IvpEventDefinition, IvpEventDirection, IvpEventOptions};
+
+    let config = Lsode2ProblemConfig::new(
+        vec![Expr::parse_expression("-1")],
+        vec!["y".into()],
+        "t".into(),
+        0.0,
+        DVector::from_element(1, 1.0),
+        1.0,
+        0.1,
+        1e-8,
+        1e-10,
+    );
+    let mut solver = StiffSolverRequest::Lsode2 {
+        config,
+        logging_level: None,
+    }
+    .prepare(None)
+    .expect("native LSODE2 route should prepare");
+    solver
+        .try_set_events(
+            vec![
+                IvpEventDefinition::new(
+                    "early_crossing",
+                    Expr::parse_expression("y-0.8"),
+                    IvpEventDirection::Falling,
+                    false,
+                ),
+                IvpEventDefinition::new(
+                    "domain_failure",
+                    Expr::parse_expression("ln(y-0.3)"),
+                    IvpEventDirection::Either,
+                    false,
+                ),
+            ],
+            IvpEventOptions::try_new(1e-10, 64, 8).unwrap(),
+        )
+        .expect("valid event expressions should prepare");
+
+    let report = solver.try_solve_with_events_report(None);
+    assert!(matches!(
+        report.report.result,
+        Err(StiffAttemptError::Solve(StiffSolveError::Lsode2(
+            Lsode2Error::EventScan(_)
+        )))
+    ));
+    let occurrences = report
+        .event_occurrences
+        .expect("configured events should be reported on failure");
+    assert_eq!(occurrences.len(), 1);
+    assert_eq!(occurrences[0].id, "early_crossing");
+    assert!((occurrences[0].time - 0.2).abs() <= 2e-6);
+}
+
+#[test]
+fn stiff_api_sparse_radau_multispecies_events_stop_on_earliest_terminal_surface() {
+    use crate::numerical::Radau::api::{RadauConfig, RadauProblem};
+    use crate::numerical::ivp_constraints::IvpStateBounds;
+    use crate::numerical::ivp_events::{IvpEventDefinition, IvpEventDirection, IvpEventOptions};
+
+    // A stiff sequential reaction chain conserves total mass while crossing
+    // two diagnostic surfaces before the terminal product threshold.
+    let problem = RadauProblem::new(
+        vec![
+            Expr::parse_expression("-1000*a"),
+            Expr::parse_expression("1000*a-12*b"),
+            Expr::parse_expression("12*b"),
+        ],
+        vec!["a".into(), "b".into(), "c".into()],
+        "t",
+    );
+    let bounds = IvpStateBounds::try_new(vec![Some(-1e-5); 3], vec![Some(1.00001); 3]).unwrap();
+    let mut solver = StiffSolverRequest::Radau {
+        problem,
+        config: RadauConfig {
+            t_bound: 1.0,
+            rtol: 1e-8,
+            atol: 1e-11,
+            max_step: 0.025,
+            matrix_layout: crate::numerical::Radau::RadauMatrixLayout::Sparse,
+            ..RadauConfig::default()
+        },
+        initial_state: vec![1.0, 0.0, 0.0],
+        parameters: Vec::new(),
+    }
+    .prepare_with_state_bounds(None, bounds)
+    .expect("bounded sparse Radau should prepare");
+    solver
+        .try_set_events(
+            vec![
+                IvpEventDefinition::new(
+                    "reactant_half",
+                    Expr::parse_expression("a-0.5"),
+                    IvpEventDirection::Falling,
+                    false,
+                ),
+                IvpEventDefinition::new(
+                    "reactant_plus_intermediate",
+                    Expr::parse_expression("a+b-0.8"),
+                    IvpEventDirection::Falling,
+                    false,
+                ),
+                IvpEventDefinition::new(
+                    "product_half",
+                    Expr::parse_expression("c-0.5"),
+                    IvpEventDirection::Rising,
+                    true,
+                ),
+            ],
+            IvpEventOptions::try_new(1e-9, 80, 8).unwrap(),
+        )
+        .expect("composite surfaces should prepare");
+
+    let attempt = solver.try_solve_with_events_report(None);
+    let occurrences = attempt
+        .event_occurrences
+        .expect("event results are requested output");
+    assert_eq!(occurrences.len(), 3);
+    assert_eq!(occurrences[0].id, "reactant_half");
+    assert_eq!(occurrences[1].id, "reactant_plus_intermediate");
+    assert_eq!(occurrences[2].id, "product_half");
+    assert!(
+        occurrences
+            .windows(2)
+            .all(|pair| pair[0].time < pair[1].time)
+    );
+    let StiffSolveOutcome::Radau(solution) = attempt.report.result.unwrap() else {
+        panic!("expected Radau solution")
+    };
+    assert!((solution.t - occurrences[2].time).abs() <= 1e-12);
+    assert!((solution.y[2] - 0.5).abs() < 1e-7);
+    assert!((solution.y.iter().sum::<f64>() - 1.0).abs() < 1e-7);
+}
+
+#[test]
+fn stiff_api_native_lsode2_handles_composite_nonterminal_and_terminal_events() {
+    use crate::numerical::ivp_constraints::IvpStateBounds;
+    use crate::numerical::ivp_events::{IvpEventDefinition, IvpEventDirection, IvpEventOptions};
+
+    let config = Lsode2ProblemConfig::new(
+        vec![
+            Expr::parse_expression("-120*a"),
+            Expr::parse_expression("120*a-6*b"),
+            Expr::parse_expression("6*b-0.5*c"),
+            Expr::parse_expression("0.5*c"),
+        ],
+        vec!["a".into(), "b".into(), "c".into(), "d".into()],
+        "t".into(),
+        0.0,
+        DVector::from_vec(vec![1.0, 0.0, 0.0, 0.0]),
+        2.0,
+        0.05,
+        1e-8,
+        1e-11,
+    )
+    .with_linear_system_structure(Lsode2LinearSystemStructure::Sparse);
+    let bounds = IvpStateBounds::try_new(vec![Some(-1e-5); 4], vec![Some(1.00001); 4]).unwrap();
+    let mut solver = StiffSolverRequest::Lsode2 {
+        config,
+        logging_level: None,
+    }
+    .prepare_with_state_bounds(None, bounds)
+    .expect("bounded sparse native LSODE2 should prepare");
+    solver
+        .try_set_events(
+            vec![
+                IvpEventDefinition::new(
+                    "reactant_decay",
+                    Expr::parse_expression("a-0.25"),
+                    IvpEventDirection::Falling,
+                    false,
+                ),
+                IvpEventDefinition::new(
+                    "intermediate_product_fraction",
+                    Expr::parse_expression("c+d-0.4"),
+                    IvpEventDirection::Rising,
+                    true,
+                ),
+            ],
+            IvpEventOptions::try_new(1e-8, 80, 8).unwrap(),
+        )
+        .expect("native LSODE2 should prepare composite event expressions");
+
+    let outcome = solver
+        .try_solve()
+        .expect("terminal event is successful completion");
+    let StiffSolveOutcome::Lsode2(summary) = outcome else {
+        panic!("expected LSODE2 outcome")
+    };
+    assert_eq!(summary.status, "finished_native_terminal_event");
+    let events = solver.event_occurrences().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].id, "reactant_decay");
+    assert_eq!(events[1].id, "intermediate_product_fraction");
+    assert!(events[0].time < events[1].time);
+    assert!((events[1].state[2] + events[1].state[3] - 0.4).abs() < 1e-6);
+    let trajectory = solver.trajectory_view().unwrap();
+    assert!((trajectory.axis[trajectory.axis.len() - 1] - events[1].time).abs() <= 1e-12);
+}
+
+#[test]
+fn stiff_api_radau_pre_cancel_with_events_keeps_cancellation_typed() {
+    use crate::numerical::Radau::api::{RadauConfig, RadauProblem};
+    use crate::numerical::ivp_events::{IvpEventDefinition, IvpEventDirection, IvpEventOptions};
+
+    let problem = RadauProblem::new(vec![Expr::parse_expression("1")], vec!["y".into()], "t");
+    let mut solver = StiffSolverRequest::Radau {
+        problem,
+        config: RadauConfig {
+            t_bound: 1.0,
+            ..RadauConfig::default()
+        },
+        initial_state: vec![0.0],
+        parameters: Vec::new(),
+    }
+    .prepare(None)
+    .unwrap();
+    solver
+        .try_set_events(
+            vec![IvpEventDefinition::new(
+                "root",
+                Expr::parse_expression("y-0.5"),
+                IvpEventDirection::Rising,
+                true,
+            )],
+            IvpEventOptions::try_new(1e-8, 32, 2).unwrap(),
+        )
+        .unwrap();
+    let token = CancellationToken::new();
+    token.cancel();
+    let report = solver.try_solve_with_events_report(Some(token));
+    assert!(matches!(
+        report.report.result,
+        Err(StiffAttemptError::Cancelled(StiffCancellationError::Radau(
+            crate::numerical::Radau::api::RadauCancellationError::Cancelled { .. }
+        )))
+    ));
+    assert_eq!(report.event_occurrences.unwrap(), Vec::new());
+}
+
+#[test]
+fn stiff_api_backward_euler_events_stop_and_unsupported_routes_reject_them_typed() {
+    use crate::numerical::BE::{BeSolverOptions, BeStatus};
+    use crate::numerical::ivp_events::{IvpEventDefinition, IvpEventDirection, IvpEventOptions};
+
+    let mut be = StiffSolverRequest::BackwardEuler {
+        options: BeSolverOptions::new(
+            vec![Expr::parse_expression("1")],
+            vec!["y".into()],
+            "t".into(),
+            1e-10,
+            8,
+            Some(0.75),
+            0.0,
+            1.0,
+            DVector::from_element(1, 0.0),
+        ),
+        equation_parameters: Vec::new(),
+        parameter_values: Vec::new(),
+    }
+    .prepare(None)
+    .unwrap();
+    be.try_set_events(
+        vec![IvpEventDefinition::new(
+            "level",
+            Expr::parse_expression("y-0.4"),
+            IvpEventDirection::Rising,
+            true,
+        )],
+        IvpEventOptions::try_new(1e-10, 64, 4).unwrap(),
+    )
+    .unwrap();
+    let report = be.try_solve_with_events_report(None);
+    assert!(matches!(
+        report.report.result,
+        Ok(StiffSolveOutcome::BackwardEuler)
+    ));
+    let occurrences = report.event_occurrences.unwrap();
+    assert_eq!(occurrences.len(), 1);
+    assert!((occurrences[0].time - 0.4).abs() <= 1e-9);
+    let PreparedStiffSolver::BackwardEuler(be) = be else {
+        panic!("expected Backward Euler route")
+    };
+    assert_eq!(be.status(), BeStatus::StoppedByEvent);
+    assert_eq!(be.event_occurrences().len(), 1);
+    assert!((be.event_occurrences()[0].time - 0.4).abs() <= 1e-9);
+
+    let bdf_options = BdfSolverOptions::for_bdf(
+        vec![Expr::parse_expression("-y")],
+        vec!["y".into()],
+        "t".into(),
+        0.0,
+        DVector::from_element(1, 1.0),
+        0.1,
+        0.01,
+        1e-9,
+        1e-12,
+        None,
+        false,
+        None,
+    );
+    let mut reference_bdf = StiffSolverRequest::Bdf {
+        options: bdf_options.clone(),
+    }
+    .prepare(None)
+    .unwrap();
+    reference_bdf.try_solve().unwrap();
+    let (_, reference_states) = reference_bdf.as_bdf().unwrap().get_result_ref();
+    let accepted_state_after_event = reference_states
+        .row_iter()
+        .map(|state| state[0])
+        .find(|state| *state <= 0.95)
+        .expect("reference BDF trajectory must cross the event level");
+
+    let mut bdf = StiffSolverRequest::Bdf {
+        options: bdf_options,
+    }
+    .prepare(None)
+    .unwrap();
+    bdf.as_bdf_mut()
+        .unwrap()
+        .try_set_stop_condition(std::collections::HashMap::from([(
+            "y".to_owned(),
+            accepted_state_after_event,
+        )]))
+        .unwrap();
+    bdf.try_set_events(
+        vec![IvpEventDefinition::new(
+            "half_level",
+            Expr::parse_expression("y-0.95"),
+            IvpEventDirection::Falling,
+            true,
+        )],
+        IvpEventOptions::try_new(1e-10, 64, 1).unwrap(),
+    )
+    .expect("BDF accepts localized events on its dense-output route");
+    let report = bdf.try_solve_with_events_report(None);
+    assert!(report.report.result.is_ok());
+    let occurrences = report
+        .event_occurrences
+        .expect("event monitor was configured");
+    assert_eq!(occurrences.len(), 1);
+    assert!(occurrences[0].terminal);
+    assert!(
+        (occurrences[0].time - (-0.95_f64.ln())).abs() < 2e-8,
+        "event_time={} expected={}",
+        occurrences[0].time,
+        -0.95_f64.ln()
+    );
+    assert_eq!(
+        bdf.as_bdf().unwrap().status_kind(),
+        crate::numerical::BDF::BDF_api::BdfStatus::StoppedByEvent
+    );
+    let (times, _) = bdf.as_bdf().unwrap().get_result_ref();
+    assert!((times[times.len() - 1] - occurrences[0].time).abs() <= 1e-12);
+    assert!(matches!(
+        bdf.as_bdf_mut()
+            .unwrap()
+            .try_continue_in_time_with_parameter_values(DVector::zeros(0), 0.2),
+        Err(crate::numerical::BDF::BDF_api::BdfSolveError::TerminalEventRequiresFreshRestart)
+    ));
+
+    for execution in [
+        crate::numerical::StiffAPI::lsode2::Lsode2NativeExecutionConfig::bridge_solve(),
+        crate::numerical::StiffAPI::lsode2::Lsode2NativeExecutionConfig::probe_before_bridge(8, 4),
+    ] {
+        let config = lsode2_config().with_native_execution(execution);
+        let mut lsode2 = StiffSolverRequest::Lsode2 {
+            config,
+            logging_level: None,
+        }
+        .prepare(None)
+        .unwrap();
+        let error = lsode2
+            .try_set_events(
+                vec![IvpEventDefinition::new(
+                    "unsupported",
+                    Expr::parse_expression("y"),
+                    IvpEventDirection::Either,
+                    true,
+                )],
+                IvpEventOptions::try_new(1e-8, 8, 1).unwrap(),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            StiffEventSetupError::Lsode2(
+                crate::numerical::LSODE2::Lsode2Error::UnsupportedBackend(_)
+            )
+        ));
+    }
+}
+
+#[test]
+fn accepted_step_cancellation_precedes_terminal_event_scan_on_stiff_routes() {
+    use crate::numerical::BDF::BDF_api::BdfSolverOptions;
+    use crate::numerical::BE::BeSolverOptions;
+    use crate::numerical::Radau::api::{RadauConfig, RadauProblem};
+    use crate::numerical::ivp_events::{IvpEventDefinition, IvpEventDirection, IvpEventOptions};
+
+    let make_event = || {
+        vec![IvpEventDefinition::new(
+            "threshold",
+            Expr::parse_expression("y-0.4"),
+            IvpEventDirection::Rising,
+            true,
+        )]
+    };
+    let event_options = || IvpEventOptions::try_new(1e-10, 64, 4).unwrap();
+
+    let mut backward_euler = StiffSolverRequest::BackwardEuler {
+        options: BeSolverOptions::new(
+            vec![Expr::parse_expression("1")],
+            vec!["y".into()],
+            "t".into(),
+            1e-10,
+            8,
+            Some(0.75),
+            0.0,
+            1.0,
+            DVector::from_element(1, 0.0),
+        ),
+        equation_parameters: Vec::new(),
+        parameter_values: Vec::new(),
+    }
+    .prepare(None)
+    .unwrap();
+    backward_euler
+        .try_set_events(make_event(), event_options())
+        .unwrap();
+    let token = CancellationToken::new();
+    token.cancel_on_nth_poll_for_test(4);
+    let report = backward_euler.try_solve_with_events_report(Some(token));
+    assert!(matches!(
+        report.report.result,
+        Err(StiffAttemptError::Cancelled(
+            StiffCancellationError::BackwardEuler(_)
+        ))
+    ));
+    assert!(report.event_occurrences.unwrap().is_empty());
+    let partial = report
+        .report
+        .partial_trajectory
+        .expect("cancelled accepted work must retain its diagnostic endpoint");
+    assert_eq!(partial.accepted_steps, Some(1));
+    assert_eq!(partial.axis.as_slice(), &[0.0, 0.75]);
+    assert_eq!(partial.values[(1, 0)], 0.75);
+
+    let problem = RadauProblem::new(vec![Expr::parse_expression("1")], vec!["y".into()], "t");
+    let mut radau = StiffSolverRequest::Radau {
+        problem,
+        config: RadauConfig {
+            t_bound: 1.0,
+            first_step: Some(0.75),
+            max_step: 1.0,
+            ..RadauConfig::default()
+        },
+        initial_state: vec![0.0],
+        parameters: Vec::new(),
+    }
+    .prepare(None)
+    .unwrap();
+    radau.try_set_events(make_event(), event_options()).unwrap();
+    let token = CancellationToken::new();
+    token.cancel_on_nth_poll_for_test(4);
+    let report = radau.try_solve_with_events_report(Some(token));
+    assert!(
+        matches!(
+            report.report.result,
+            Err(StiffAttemptError::Cancelled(StiffCancellationError::Radau(
+                crate::numerical::Radau::api::RadauCancellationError::Cancelled { .. }
+            )))
+        ),
+        "unexpected Radau report: {:?}",
+        report.report.result
+    );
+    assert!(report.event_occurrences.unwrap().is_empty());
+    let partial = report
+        .report
+        .partial_trajectory
+        .expect("cancelled accepted work must retain its diagnostic endpoint");
+    assert_eq!(partial.accepted_steps, Some(1));
+    assert_eq!(
+        partial.axis.len(),
+        1,
+        "Radau cancellation snapshot is final-state only"
+    );
+    assert!((partial.axis[0] - 0.75).abs() <= 1e-14);
+    assert!((partial.values[(0, 0)] - 0.75).abs() <= 1e-14);
+
+    let bdf_options = BdfSolverOptions::for_bdf(
+        vec![Expr::parse_expression("1")],
+        vec!["y".into()],
+        "t".into(),
+        0.0,
+        DVector::from_element(1, 0.0),
+        1.0,
+        0.75,
+        1e-9,
+        1e-12,
+        None,
+        false,
+        Some(0.75),
+    );
+    let mut bdf = StiffSolverRequest::Bdf {
+        options: bdf_options,
+    }
+    .prepare(None)
+    .unwrap();
+    bdf.try_set_events(make_event(), event_options()).unwrap();
+    let token = CancellationToken::new();
+    token.cancel_on_nth_poll_for_test(3);
+    let report = bdf.try_solve_with_events_report(Some(token));
+    assert!(matches!(
+        report.report.result,
+        Err(StiffAttemptError::Cancelled(StiffCancellationError::Bdf(
+            crate::numerical::BDF::BDF_api::BdfSolveError::Cancelled { .. }
+        )))
+    ));
+    assert!(report.event_occurrences.unwrap().is_empty());
+    let partial = report
+        .report
+        .partial_trajectory
+        .expect("cancelled accepted BDF work must remain diagnostic");
+    assert_eq!(partial.accepted_steps, Some(1));
+    assert_eq!(partial.axis.len(), 2);
+    assert!((partial.axis[1] - 0.75).abs() <= 1e-14);
+    assert!((partial.values[(1, 0)] - 0.75).abs() <= 1e-14);
+}
+
+#[test]
 fn symbolic_aliases_are_expanded_before_preparation_on_every_stiff_route() {
     use crate::numerical::BE::BeSolverOptions;
     use crate::numerical::Radau::api::{RadauConfig, RadauProblem};
@@ -121,6 +1429,41 @@ fn symbolic_aliases_are_expanded_before_preparation_on_every_stiff_route() {
     .prepare(None)
     .unwrap();
     radau.try_solve().unwrap();
+}
+
+#[test]
+fn stiff_api_bdf_request_preserves_native_sample_grid_configuration() {
+    let grid =
+        crate::numerical::interpolation::trajectory_sampling::SampleGrid::uniform(0.0, 0.5, 21)
+            .unwrap();
+    let options = BdfSolverOptions::for_bdf(
+        vec![Expr::parse_expression("-y")],
+        vec!["y".to_owned()],
+        "t".to_owned(),
+        0.0,
+        DVector::from_element(1, 1.0),
+        0.5,
+        0.1,
+        1e-9,
+        1e-11,
+        None,
+        false,
+        None,
+    )
+    .try_with_sample_grid(grid.clone())
+    .unwrap();
+    let mut prepared = StiffSolverRequest::Bdf { options }.prepare(None).unwrap();
+    prepared.try_solve().unwrap();
+
+    let bdf = prepared
+        .as_bdf()
+        .expect("BDF route should remain accessible");
+    let (times, states) = bdf
+        .sampled_result_ref()
+        .expect("facade must preserve native BDF sampled output");
+    assert_eq!(times.as_slice(), grid.times());
+    assert_eq!(states.nrows(), grid.len());
+    assert!((states[(grid.len() - 1, 0)] - (-0.5f64).exp()).abs() < 2e-8);
 }
 
 #[test]
@@ -352,6 +1695,45 @@ fn attempt_report_marks_pre_cancelled_state_as_diagnostic_only() {
     assert_eq!(partial.values.shape(), (1, 1));
     assert_eq!(partial.values[(0, 0)], 2.0);
     assert_eq!(partial.accepted_steps, Some(0));
+}
+
+#[test]
+fn attempt_report_does_not_misclassify_native_failure_as_cancellation() {
+    let options = BdfSolverOptions::for_bdf(
+        vec![Expr::parse_expression("-y")],
+        vec!["y".into()],
+        "t".into(),
+        0.0,
+        DVector::from_element(1, 1.0),
+        0.1,
+        0.01,
+        1e-6,
+        1e-9,
+        None,
+        false,
+        None,
+    )
+    .with_max_steps(0);
+    let mut prepared = StiffSolverRequest::Bdf { options }
+        .prepare(None)
+        .expect("BDF request should prepare before runtime step-limit validation");
+    let token = crate::numerical::CancellationToken::new();
+
+    let report = prepared.try_solve_with_report(Some(token.clone()));
+    assert!(matches!(
+        report.result,
+        Err(StiffAttemptError::Solve(StiffSolveError::Bdf(
+            BdfSolveError::InvalidMaxSteps
+        )))
+    ));
+    assert_eq!(
+        report.cancellation_at_return,
+        StiffCancellationDisposition::NotRequested
+    );
+    assert_eq!(
+        report.cancellation_disposition_for(&token),
+        StiffCancellationDisposition::NotRequested
+    );
 }
 
 #[test]
@@ -694,6 +2076,272 @@ fn failed_initial_state_retry_does_not_reuse_prior_attempt_data() {
         assert!(retry.telemetry.is_none(), "{:?}", solver.kind());
         assert!(retry.partial_trajectory.is_none(), "{:?}", solver.kind());
     }
+}
+
+#[test]
+fn common_state_bounds_are_enforced_by_all_stiff_routes_and_restarts() {
+    use crate::numerical::BE::BeSolverOptions;
+    use crate::numerical::Radau::api::{RadauConfig, RadauProblem};
+
+    let bounds = IvpStateBounds::try_new(vec![Some(0.0)], vec![Some(1.1)]).unwrap();
+    let y0 = DVector::from_element(1, 1.0);
+    let interval_end = 0.02;
+    let bdf = BdfSolverOptions::for_bdf(
+        vec![Expr::parse_expression("-y")],
+        vec!["y".into()],
+        "t".into(),
+        0.0,
+        y0.clone(),
+        interval_end,
+        0.01,
+        1e-7,
+        1e-9,
+        None,
+        false,
+        Some(0.01),
+    );
+    let be = BeSolverOptions::new(
+        vec![Expr::parse_expression("-y")],
+        vec!["y".into()],
+        "t".into(),
+        1e-9,
+        20,
+        Some(0.01),
+        0.0,
+        interval_end,
+        y0.clone(),
+    );
+    let radau = RadauProblem::new(vec![Expr::parse_expression("-y")], vec!["y".into()], "t");
+    let lsode2 = lsode2_config();
+
+    let requests = vec![
+        StiffSolverRequest::Bdf { options: bdf },
+        StiffSolverRequest::BackwardEuler {
+            options: be,
+            equation_parameters: Vec::new(),
+            parameter_values: Vec::new(),
+        },
+        StiffSolverRequest::Radau {
+            problem: radau,
+            config: RadauConfig {
+                t_bound: interval_end,
+                first_step: Some(0.01),
+                ..RadauConfig::default()
+            },
+            initial_state: vec![1.0],
+            parameters: Vec::new(),
+        },
+        StiffSolverRequest::Lsode2 {
+            config: lsode2,
+            logging_level: None,
+        },
+    ];
+
+    let invalid_initial_bounds = IvpStateBounds::try_new(vec![Some(1.5)], vec![Some(2.0)]).unwrap();
+    for request in &requests {
+        let error = match request
+            .clone()
+            .prepare_with_state_bounds(None, invalid_initial_bounds.clone())
+        {
+            Ok(_) => panic!("out-of-bounds initial state must fail before preparation"),
+            Err(error) => error,
+        };
+        assert!(matches!(
+            error,
+            StiffApiError::InitialStateOutsideBounds { .. }
+        ));
+    }
+
+    for request in requests {
+        let mut prepared = request
+            .prepare_with_state_bounds(None, bounds.clone())
+            .unwrap();
+        prepared.try_solve().unwrap_or_else(|error| {
+            panic!(
+                "bounded baseline solve failed for {:?}: {error}",
+                prepared.kind()
+            )
+        });
+        let error = prepared
+            .try_solve_with_initial_state(DVector::from_element(1, 2.0))
+            .expect_err("restarting outside the configured bounds must fail");
+        assert_eq!(error.solver_kind(), prepared.kind());
+        prepared.try_solve().unwrap_or_else(|error| {
+            panic!(
+                "failed bounds restart mutated {:?}: {error}",
+                prepared.kind()
+            )
+        });
+    }
+}
+
+#[test]
+fn disabled_common_state_bounds_preserve_results_and_callback_work() {
+    use crate::numerical::BE::BeSolverOptions;
+    use crate::numerical::Radau::api::{RadauConfig, RadauProblem};
+    use crate::symbolic::ivp_telemetry::IvpTelemetrySnapshot;
+
+    let make_requests = || {
+        let y0 = DVector::from_element(1, 1.0);
+        let bdf = BdfSolverOptions::for_bdf(
+            vec![Expr::parse_expression("-y")],
+            vec!["y".into()],
+            "t".into(),
+            0.0,
+            y0.clone(),
+            0.05,
+            0.01,
+            1e-8,
+            1e-10,
+            None,
+            false,
+            Some(0.005),
+        );
+        let be = BeSolverOptions::new(
+            vec![Expr::parse_expression("-y")],
+            vec!["y".into()],
+            "t".into(),
+            1e-10,
+            20,
+            Some(0.005),
+            0.0,
+            0.05,
+            y0.clone(),
+        );
+        let radau = RadauProblem::new(vec![Expr::parse_expression("-y")], vec!["y".into()], "t");
+        let lsode2 = Lsode2ProblemConfig::new(
+            vec![Expr::parse_expression("-y")],
+            vec!["y".into()],
+            "t".into(),
+            0.0,
+            y0,
+            0.05,
+            0.01,
+            1e-8,
+            1e-10,
+        );
+        vec![
+            StiffSolverRequest::Bdf { options: bdf },
+            StiffSolverRequest::BackwardEuler {
+                options: be,
+                equation_parameters: Vec::new(),
+                parameter_values: Vec::new(),
+            },
+            StiffSolverRequest::Radau {
+                problem: radau,
+                config: RadauConfig {
+                    t_bound: 0.05,
+                    first_step: Some(0.005),
+                    max_step: 0.01,
+                    ..RadauConfig::default()
+                },
+                initial_state: vec![1.0],
+                parameters: Vec::new(),
+            },
+            StiffSolverRequest::Lsode2 {
+                config: lsode2,
+                logging_level: None,
+            },
+        ]
+    };
+
+    let callback_counts = |snapshot: IvpTelemetrySnapshot| {
+        (snapshot.residual_evaluations, snapshot.jacobian_evaluations)
+    };
+    let terminal_and_work =
+        |solver: &PreparedStiffSolver, outcome: StiffSolveOutcome| match (solver, outcome) {
+            (PreparedStiffSolver::Bdf(native), StiffSolveOutcome::Bdf) => {
+                let values = native.get_result_ref().1;
+                (
+                    values[(values.nrows() - 1, 0)],
+                    Some(callback_counts(
+                        native
+                            .symbolic_ivp_telemetry_snapshot()
+                            .expect("Detailed mode exposes symbolic callback counts"),
+                    )),
+                )
+            }
+            (PreparedStiffSolver::BackwardEuler(native), StiffSolveOutcome::BackwardEuler) => {
+                let values = native.trajectory().1;
+                (
+                    values[(values.nrows() - 1, 0)],
+                    Some(callback_counts(
+                        native
+                            .symbolic_ivp_telemetry_snapshot()
+                            .expect("Detailed mode exposes symbolic callback counts"),
+                    )),
+                )
+            }
+            (PreparedStiffSolver::Lsode2(native), StiffSolveOutcome::Lsode2(_)) => {
+                let values = native.get_result_ref().1;
+                (
+                    values[(values.nrows() - 1, 0)],
+                    Some(callback_counts(native.telemetry_snapshot())),
+                )
+            }
+            (PreparedStiffSolver::Radau(_), StiffSolveOutcome::Radau(solution)) => (
+                solution.y[0],
+                Some((
+                    solution.telemetry().counters["residual_evaluations"],
+                    solution.telemetry().counters["jacobian_evaluations"],
+                )),
+            ),
+            (_, other) => panic!("unexpected outcome for {:?}: {other:?}", solver.kind()),
+        };
+
+    let all_none = IvpStateBounds::try_new(vec![None], vec![None]).unwrap();
+    assert!(all_none.is_unbounded());
+    let preset = StiffPreset::expr_dense().with_telemetry(SolverTelemetryMode::Detailed);
+
+    for (request, bounded_request) in make_requests().into_iter().zip(make_requests()) {
+        let mut baseline = request.prepare(Some(&preset)).unwrap();
+        let mut no_op_bounds = bounded_request
+            .prepare_with_state_bounds(Some(&preset), all_none.clone())
+            .unwrap();
+        let baseline_outcome = baseline.try_solve().unwrap();
+        let bounded_outcome = no_op_bounds.try_solve().unwrap();
+        let (baseline_end, baseline_work) = terminal_and_work(&baseline, baseline_outcome);
+        let (bounded_end, bounded_work) = terminal_and_work(&no_op_bounds, bounded_outcome);
+        assert_eq!(baseline_end, bounded_end, "route {:?}", baseline.kind());
+        assert_eq!(baseline_work, bounded_work, "route {:?}", baseline.kind());
+    }
+}
+
+#[test]
+fn failed_bounded_radau_rebind_keeps_previous_facade_binding() {
+    use crate::numerical::Radau::api::{RadauConfig, RadauProblem};
+
+    let problem = RadauProblem::new(vec![Expr::parse_expression("rate")], vec!["y".into()], "t")
+        .with_parameter_names(vec!["rate".into()]);
+    let request = StiffSolverRequest::Radau {
+        problem,
+        config: RadauConfig {
+            t_bound: 0.1,
+            first_step: Some(0.01),
+            ..RadauConfig::default()
+        },
+        initial_state: vec![0.0],
+        parameters: vec![0.2],
+    };
+    let bounds = IvpStateBounds::try_new(vec![Some(-0.1)], vec![Some(1.0)]).unwrap();
+    let mut prepared = request.prepare_with_state_bounds(None, bounds).unwrap();
+    let first = match prepared.try_solve().unwrap() {
+        StiffSolveOutcome::Radau(solution) => solution,
+        other => panic!("expected Radau solution, got {other:?}"),
+    };
+    let expected = first.y[0];
+
+    let failed = prepared.try_solve_with_parameter_values(
+        DVector::from_element(1, 2.0),
+        DVector::from_element(1, 0.8),
+    );
+    assert!(matches!(failed, Err(StiffSolveError::Radau(_))));
+
+    let retried = match prepared.try_solve().unwrap() {
+        StiffSolveOutcome::Radau(solution) => solution,
+        other => panic!("expected Radau solution, got {other:?}"),
+    };
+    assert!((retried.y[0] - expected).abs() <= 1e-12);
 }
 
 #[test]
@@ -1608,6 +3256,8 @@ fn prepared_solver_reports_unavailable_or_solver_specific_trajectory_routes() {
             solver: radau,
             initial_state: vec![1.0],
             parameters: Vec::new(),
+            state_bounds: None,
+            events: None,
         })
         .trajectory_view(),
         Err(StiffPostprocessError::RadauSolutionRequired)
@@ -2472,6 +4122,8 @@ fn prepared_facade_reports_effective_telemetry_mode_for_each_native_solver() {
             solver: radau,
             initial_state: vec![1.0],
             parameters: Vec::new(),
+            state_bounds: None,
+            events: None,
         });
         assert_eq!(radau.telemetry_mode(), mode);
         assert_eq!(

@@ -23,6 +23,7 @@ use super::step::{
 use super::telemetry::{RadauAdaptiveStepTrace, RadauCallbackStage};
 use super::workspace::RadauWorkspace;
 use crate::numerical::CancellationToken;
+use crate::numerical::ivp_events::{IvpEventMonitor, IvpEventOccurrence};
 
 /// Final state and basic lifecycle counters for one adaptive solve.
 #[derive(Debug, Clone, PartialEq)]
@@ -32,6 +33,8 @@ pub(crate) struct RadauSolveResult {
     pub(crate) attempts: usize,
     pub(crate) accepted_steps: usize,
     pub(crate) rejected_steps: usize,
+    pub(crate) event_occurrences: Vec<IvpEventOccurrence>,
+    pub(crate) stopped_by_terminal_event: bool,
 }
 
 /// Solve a dense problem through a prepared numeric session.
@@ -122,6 +125,7 @@ pub(crate) fn try_solve_symbolic_dense_with_output(
         y0,
         None,
         &mut failure_state,
+        None,
     )
 }
 
@@ -131,6 +135,7 @@ pub(crate) fn try_solve_symbolic_dense_with_output_and_cancellation(
     y0: &[f64],
     cancellation: Option<&CancellationToken>,
     failure_state: &mut Option<RadauFailureState>,
+    events: Option<&mut IvpEventMonitor>,
 ) -> Result<(RadauSolveResult, RadauOutput), RadauError> {
     config.validate()?;
     callbacks.telemetry_mut().set_mode(config.telemetry);
@@ -161,13 +166,14 @@ pub(crate) fn try_solve_symbolic_dense_with_output_and_cancellation(
         workspace,
     };
     let mut collector = RadauOutputCollector::new(config.output.clone(), y0.len())?;
-    let result = run_adaptive_dense_with_output(
+    let result = run_adaptive_dense_with_output_and_events(
         config,
         y0,
         &mut runner,
         Some(&mut collector),
         cancellation,
         Some(failure_state),
+        events,
     );
     let runtime_telemetry = runner.workspace.telemetry.clone();
     drop(runner);
@@ -198,6 +204,7 @@ trait AdaptiveStepRunner {
     fn dense_output_segment(
         &mut self,
     ) -> Result<Option<super::dense_output::RadauDenseOutputSegment>, RadauError>;
+    fn evaluate_dense_output_into(&mut self, t: f64, output: &mut [f64]) -> Result<(), RadauError>;
     fn refresh_jacobian(&mut self, t: f64, y: &[f64]) -> Result<(), RadauError>;
     fn jacobian_current(&mut self) -> bool;
     fn mark_jacobian_stale(&mut self);
@@ -300,6 +307,12 @@ where
         &mut self,
     ) -> Result<Option<super::dense_output::RadauDenseOutputSegment>, RadauError> {
         self.session.workspace().dense_output_segment()
+    }
+
+    fn evaluate_dense_output_into(&mut self, t: f64, output: &mut [f64]) -> Result<(), RadauError> {
+        self.session
+            .workspace()
+            .evaluate_dense_output_into(t, output)
     }
 
     fn refresh_jacobian(&mut self, t: f64, y: &[f64]) -> Result<(), RadauError> {
@@ -417,6 +430,10 @@ impl<'config, 'callbacks> AdaptiveStepRunner for SymbolicStepRunner<'config, 'ca
         self.workspace.dense_output_segment()
     }
 
+    fn evaluate_dense_output_into(&mut self, t: f64, output: &mut [f64]) -> Result<(), RadauError> {
+        self.workspace.evaluate_dense_output_into(t, output)
+    }
+
     fn refresh_jacobian(&mut self, t: f64, y: &[f64]) -> Result<(), RadauError> {
         self.callbacks.evaluate_jacobian_layout(
             t,
@@ -477,8 +494,36 @@ fn run_adaptive_dense_with_output<R>(
 where
     R: AdaptiveStepRunner,
 {
+    run_adaptive_dense_with_output_and_events(
+        config,
+        y0,
+        runner,
+        output,
+        cancellation,
+        failure_state,
+        None,
+    )
+}
+
+fn run_adaptive_dense_with_output_and_events<R>(
+    config: &RadauConfig,
+    y0: &[f64],
+    runner: &mut R,
+    mut output: Option<&mut RadauOutputCollector>,
+    cancellation: Option<&CancellationToken>,
+    failure_state: Option<&mut Option<RadauFailureState>>,
+    mut events: Option<&mut IvpEventMonitor>,
+) -> Result<RadauSolveResult, RadauError>
+where
+    R: AdaptiveStepRunner,
+{
     let mut state = RadauSolverState::new(config, y0)?;
     let result = (|| -> Result<(), RadauError> {
+        if let Some(events) = events.as_deref_mut() {
+            events
+                .initialize(state.t, &state.y)
+                .map_err(|error| RadauError::EventProcessing(error.to_string()))?;
+        }
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
             return Err(cancelled_error(&state));
         }
@@ -562,9 +607,33 @@ where
                     if cancellation.is_some_and(CancellationToken::is_cancelled) {
                         return Err(cancelled_error(&state));
                     }
-                    if let Some(collector) = output.as_mut() {
+                    if output
+                        .as_ref()
+                        .is_some_and(|collector| collector.requires_dense_segment())
+                    {
                         if let Some(segment) = runner.dense_output_segment()? {
-                            collector.push(segment)?;
+                            output
+                                .as_mut()
+                                .expect("dense output was checked above")
+                                .push(segment)?;
+                        }
+                    }
+                    if let Some(events) = events.as_deref_mut() {
+                        let terminal = events
+                            .scan_accepted_segment(next_t, &state.y, |time, interpolated| {
+                                runner.evaluate_dense_output_into(time, interpolated)
+                            })
+                            .map_err(|error| RadauError::EventProcessing(error.to_string()))?;
+                        if terminal {
+                            let hit = events
+                                .terminal_occurrence()
+                                .ok_or(RadauError::InvalidDenseOutput)?;
+                            state.t = hit.time;
+                            state.y.copy_from_slice(&hit.state);
+                            if let Some(output) = output.as_deref_mut() {
+                                output.truncate_after(hit.time)?;
+                            }
+                            break;
                         }
                     }
                     if recompute_jac {
@@ -688,6 +757,11 @@ where
         attempts: state.attempts,
         accepted_steps: state.accepted_steps,
         rejected_steps: state.rejected_steps,
+        event_occurrences: events
+            .as_deref()
+            .map(|events| events.occurrences().to_vec())
+            .unwrap_or_default(),
+        stopped_by_terminal_event: events.as_deref().is_some_and(IvpEventMonitor::terminal_hit),
     })
 }
 
@@ -950,6 +1024,10 @@ where
         self.workspace.dense_output_segment()
     }
 
+    fn evaluate_dense_output_into(&mut self, t: f64, output: &mut [f64]) -> Result<(), RadauError> {
+        self.workspace.evaluate_dense_output_into(t, output)
+    }
+
     fn refresh_jacobian(&mut self, t: f64, y: &[f64]) -> Result<(), RadauError> {
         self.workspace.telemetry.count_stage(RadauStage::Jacobian);
         let jacobian = &mut *self.jacobian;
@@ -977,5 +1055,122 @@ where
 
     fn invalidate_factor(&mut self) {
         self.workspace.invalidate_factor();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AdaptiveStepRunner, run_adaptive_dense_with_output};
+    use crate::numerical::Radau::new::{
+        config::RadauConfig,
+        dense_output::RadauDenseOutputSegment,
+        error::RadauError,
+        output::{RadauOutputCollector, RadauOutputPolicy},
+        step::RadauStepResult,
+        telemetry::RadauAdaptiveStepTrace,
+    };
+
+    struct CountingRunner {
+        dense_segment_requests: usize,
+        last_step: Option<(f64, f64, Vec<f64>)>,
+    }
+
+    impl AdaptiveStepRunner for CountingRunner {
+        fn select_initial_step(
+            &mut self,
+            _config: &RadauConfig,
+            _t: f64,
+            _direction: f64,
+            _y: &[f64],
+        ) -> Result<f64, RadauError> {
+            Ok(0.1)
+        }
+
+        fn try_step(
+            &mut self,
+            t: f64,
+            h: f64,
+            y: &[f64],
+            output: &mut [f64],
+            _rejected: bool,
+        ) -> Result<RadauStepResult, RadauError> {
+            self.last_step = Some((t, h, y.to_vec()));
+            for (next, current) in output.iter_mut().zip(y) {
+                *next = *current + h;
+            }
+            Ok(RadauStepResult {
+                iterations: 1,
+                error_norm: 0.0,
+                rate: None,
+            })
+        }
+
+        fn record_step(&mut self, _accepted: bool) {}
+        fn record_initial_step(&mut self, _h_abs: f64) {}
+        fn record_adaptive_step(&mut self, _trace: RadauAdaptiveStepTrace) {}
+
+        fn dense_output_segment(&mut self) -> Result<Option<RadauDenseOutputSegment>, RadauError> {
+            self.dense_segment_requests += 1;
+            let Some((t, h, y)) = self.last_step.take() else {
+                return Ok(None);
+            };
+            let q = vec![h, 0.0, 0.0];
+            RadauDenseOutputSegment::new(t, h, y, q).map(Some)
+        }
+
+        fn evaluate_dense_output_into(
+            &mut self,
+            _t: f64,
+            _output: &mut [f64],
+        ) -> Result<(), RadauError> {
+            Err(RadauError::InvalidDenseOutput)
+        }
+
+        fn refresh_jacobian(&mut self, _t: f64, _y: &[f64]) -> Result<(), RadauError> {
+            Ok(())
+        }
+
+        fn jacobian_current(&mut self) -> bool {
+            true
+        }
+
+        fn mark_jacobian_stale(&mut self) {}
+        fn invalidate_factor(&mut self) {}
+    }
+
+    fn run_with_output(policy: RadauOutputPolicy) -> (usize, usize) {
+        let config = RadauConfig {
+            t0: 0.0,
+            t_bound: 0.2,
+            first_step: Some(0.1),
+            max_step: 0.1,
+            ..RadauConfig::default()
+        };
+        let mut runner = CountingRunner {
+            dense_segment_requests: 0,
+            last_step: None,
+        };
+        let mut output = RadauOutputCollector::new(policy, 1).unwrap();
+        let result = run_adaptive_dense_with_output(
+            &config,
+            &[0.0],
+            &mut runner,
+            Some(&mut output),
+            None,
+            None,
+        )
+        .unwrap();
+        (runner.dense_segment_requests, result.accepted_steps)
+    }
+
+    #[test]
+    fn final_only_skips_dense_segment_materialization_but_dense_output_keeps_it() {
+        let (final_only_requests, final_only_steps) = run_with_output(RadauOutputPolicy::FinalOnly);
+        let (dense_requests, dense_steps) = run_with_output(RadauOutputPolicy::Dense);
+
+        assert_eq!(final_only_steps, 2);
+        assert_eq!(final_only_requests, 0);
+        assert_eq!(dense_steps, 2);
+        assert_eq!(dense_requests, dense_steps);
     }
 }

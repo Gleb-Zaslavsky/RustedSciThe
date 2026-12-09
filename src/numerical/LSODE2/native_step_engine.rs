@@ -39,7 +39,7 @@ use super::native_jacobian::{
     try_compile_native_atomview_jacobian_with_parameter_handle_and_telemetry_and_policy,
 };
 use super::nonlinear_driver::Lsode2NonlinearStepDriver;
-use super::state::{Lsode2RuntimeState, Lsode2RuntimeStateSnapshot};
+use super::state::{Lsode2DenseOutputError, Lsode2RuntimeState, Lsode2RuntimeStateSnapshot};
 use super::statistics::Lsode2NativeStatistics;
 use super::step_control::{Lsode2RetryAction, Lsode2StepControlConfig};
 use super::step_cycle::{
@@ -47,6 +47,7 @@ use super::step_cycle::{
 };
 use crate::numerical::BDF::BDF_solver::{BdfJacobian, BdfLinearBackend};
 use crate::numerical::BDF::common::{NumberOrVec, norm, scale_func};
+use crate::numerical::ivp_constraints::{IvpStateBoundViolation, IvpStateBounds};
 use crate::somelinalg::banded::storage::Banded;
 use crate::symbolic::ivp_telemetry::{
     IvpTelemetry, IvpTelemetryExecution, IvpTelemetryMatrixBackend, IvpTelemetryRoute, IvpWarmStage,
@@ -111,9 +112,56 @@ pub(crate) struct PreparedNativeCallbacks {
     parameter_values_handle: Option<SharedIvpParameterValues>,
     residual_evaluator_instrumented: bool,
     jacobian_evaluator_instrumented: bool,
+    state_bounds: Option<IvpStateBounds>,
+    state_bound_violation: Rc<RefCell<Option<IvpStateBoundViolation>>>,
 }
 
 impl PreparedNativeCallbacks {
+    pub(crate) fn with_state_bounds(mut self, bounds: IvpStateBounds) -> Self {
+        let violation_slot = Rc::clone(&self.state_bound_violation);
+        let residual = Rc::clone(&self.residual);
+        let residual_bounds = bounds.clone();
+        let jacobian_bounds = bounds.clone();
+        self.residual = Rc::new(move |time, state| {
+            if let Some(violation) = residual_bounds.violation(time, state.as_slice()) {
+                violation_slot.borrow_mut().get_or_insert(violation);
+                return DVector::from_element(state.len(), f64::NAN);
+            }
+            residual(time, state)
+        });
+
+        let violation_slot = Rc::clone(&self.state_bound_violation);
+        let jacobian = Rc::clone(&self.jacobian);
+        let dimension = jacobian_bounds.dimension();
+        self.jacobian = Rc::new(RefCell::new(Box::new(move |time, state| {
+            if let Some(violation) = jacobian_bounds.violation(time, state.as_slice()) {
+                violation_slot.borrow_mut().get_or_insert(violation);
+                return BdfJacobian::Dense(DMatrix::from_element(dimension, dimension, f64::NAN));
+            }
+            (jacobian.borrow_mut())(time, state)
+        })));
+        self.state_bounds = Some(bounds);
+        self
+    }
+
+    pub(crate) fn state_bound_violation(
+        &self,
+        time: f64,
+        state: &[f64],
+    ) -> Option<IvpStateBoundViolation> {
+        self.state_bounds
+            .as_ref()
+            .and_then(|bounds| bounds.violation(time, state))
+    }
+
+    pub(crate) fn clear_state_bound_violation(&self) {
+        self.state_bound_violation.borrow_mut().take();
+    }
+
+    pub(crate) fn take_state_bound_violation(&self) -> Option<IvpStateBoundViolation> {
+        self.state_bound_violation.borrow_mut().take()
+    }
+
     pub(crate) fn parameter_values_handle(&self) -> Option<SharedIvpParameterValues> {
         self.parameter_values_handle.clone()
     }
@@ -442,6 +490,20 @@ impl Lsode2NativeStepEngine {
             Self::Dense(engine) => engine.current_solution(),
             Self::Sparse(engine) => engine.current_solution(),
             Self::Banded(engine) => engine.current_solution(),
+        }
+    }
+
+    /// Evaluate the just-accepted direct-corrector segment into caller storage.
+    /// The history is invalidated by a method handoff or a subsequent retry.
+    pub fn interpolate_last_accepted_step_into(
+        &self,
+        time: f64,
+        output: &mut [f64],
+    ) -> Result<(), Lsode2DenseOutputError> {
+        match self {
+            Self::Dense(engine) => engine.interpolate_last_accepted_step_into(time, output),
+            Self::Sparse(engine) => engine.interpolate_last_accepted_step_into(time, output),
+            Self::Banded(engine) => engine.interpolate_last_accepted_step_into(time, output),
         }
     }
 
@@ -991,6 +1053,8 @@ where
             parameter_values_handle: self.parameter_values_handle,
             residual_evaluator_instrumented: self.residual_evaluator_instrumented,
             jacobian_evaluator_instrumented: self.jacobian_evaluator_instrumented,
+            state_bounds: None,
+            state_bound_violation: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -1194,6 +1258,17 @@ where
 
     fn current_solution(&self) -> Vec<f64> {
         self.driver.cycle().state().y().to_vec()
+    }
+
+    fn interpolate_last_accepted_step_into(
+        &self,
+        time: f64,
+        output: &mut [f64],
+    ) -> Result<(), Lsode2DenseOutputError> {
+        self.driver
+            .cycle()
+            .state()
+            .interpolate_last_accepted_step_into(time, output)
     }
 
     fn clamp_step_to_t_bound(&mut self, t_bound: f64) -> Result<(), IvpBackendError> {
@@ -2546,6 +2621,90 @@ mod tests {
         let snapshot = engine.state_snapshot();
         assert_eq!(snapshot.order, 1);
         assert_eq!(snapshot.max_order, 4);
+    }
+
+    #[test]
+    fn native_dense_output_interpolates_post_accept_nordsieck_for_adams_and_bdf() {
+        for method in [
+            Lsode2NativeStepMethod::AdamsLike,
+            Lsode2NativeStepMethod::BdfLike,
+        ] {
+            let config = exponential_decay_config().with_first_step(Some(0.2));
+            let mut engine =
+                Lsode2NativeStepEngine::from_problem_config_with_method(&config, method)
+                    .expect("native solver setup should succeed")
+                    .expect("native path should be enabled");
+            let mut output = [0.0];
+            let mut saw_retried_accept = false;
+            let mut saw_order_change = false;
+
+            for _ in 0..12 {
+                let before = engine.state_snapshot();
+                let accepted_start = before.t;
+                let report = engine.step_once().expect("native step should complete");
+                let Lsode2StepCycleOutcome::Accepted { t_new, .. } = report.outcome else {
+                    panic!("step_once should finish with an accepted step");
+                };
+                saw_retried_accept |= report.retry_count > 0;
+                saw_order_change |= before.order != engine.state_snapshot().order;
+                let sample_time = accepted_start + (t_new - accepted_start) * 0.37;
+                assert!(matches!(
+                    engine.interpolate_last_accepted_step_into(sample_time, &mut []),
+                    Err(Lsode2DenseOutputError::History(_))
+                ));
+                engine
+                    .interpolate_last_accepted_step_into(sample_time, &mut output)
+                    .expect("accepted-step Nordsieck interpolation should be available");
+                let exact = (-sample_time).exp();
+                assert!(
+                    (output[0] - exact).abs() <= 2e-5,
+                    "method={method:?}, interval=[{accepted_start}, {t_new}], got={}, exact={exact}",
+                    output[0]
+                );
+                for endpoint in [accepted_start, t_new] {
+                    engine
+                        .interpolate_last_accepted_step_into(endpoint, &mut output)
+                        .expect("accepted-step endpoints should be interpolable");
+                    let endpoint_exact = (-endpoint).exp();
+                    assert!(
+                        (output[0] - endpoint_exact).abs() <= 2e-5,
+                        "method={method:?}, endpoint={endpoint}, got={}, exact={endpoint_exact}",
+                        output[0]
+                    );
+                }
+            }
+
+            assert!(
+                saw_retried_accept,
+                "fixture should exercise an accepted retry"
+            );
+            assert!(
+                saw_order_change,
+                "fixture should exercise an order transition"
+            );
+            assert!(matches!(
+                engine.interpolate_last_accepted_step_into(f64::NAN, &mut output),
+                Err(Lsode2DenseOutputError::NonFiniteTime(_))
+            ));
+            let outside = engine.state_snapshot().t + 1.0;
+            assert!(matches!(
+                engine.interpolate_last_accepted_step_into(outside, &mut output),
+                Err(Lsode2DenseOutputError::TimeOutsideAcceptedInterval { .. })
+            ));
+            engine
+                .switch_method(
+                    &config,
+                    match method {
+                        Lsode2NativeStepMethod::AdamsLike => Lsode2NativeStepMethod::BdfLike,
+                        Lsode2NativeStepMethod::BdfLike => Lsode2NativeStepMethod::AdamsLike,
+                    },
+                )
+                .expect("native method handoff should succeed");
+            assert!(matches!(
+                engine.interpolate_last_accepted_step_into(0.0, &mut output),
+                Err(Lsode2DenseOutputError::NoAcceptedCorrectorStep)
+            ));
+        }
     }
 
     #[test]

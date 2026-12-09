@@ -1,5 +1,79 @@
 # RustedSciThe Python bindings TODO
 
+## IVP Events And Transactional Segments (2026-12-08)
+
+- [x] Add thin `IvpEvent`, `IvpEventOptions`, and `IvpEventOccurrence` PyO3
+  values and forward event configuration through `PreparedStiffSolver` to the
+  native StiffAPI. Event occurrences are copied only when explicitly read.
+- [x] Publish route capability and typed rejection: StiffAPI supports BDF,
+  Radau, Backward Euler and native LSODE2 event monitors;
+  LSODE2 bridge/probe routes reject setup. LSODE2 terminal roots truncate
+  output and require an explicit fresh restart before continuation.
+- [x] Add Python contract coverage for BDF, Radau, Backward Euler and native LSODE2,
+  including terminal-root localization and typed unsupported
+  LSODE2 bridge/probe routes, event argument validation, `.pyi` exports,
+  direct symbolic wrapper parity and an executable example.
+- [x] Confirm direct BE/Radau symbolic event wrapper coverage, BDF event
+  capability, public occurrence getters and the example inventory;
+  the Python contract matrix passes with the Windows test-runner stack/path
+  workaround used for this run (392 passed, 2 skipped). Automating this runner
+  setup remains open; plain main-thread runs can overflow the small Windows
+  Python stack in unrelated BVP tests, and generated AOT builds need a short
+  temporary path to avoid MSVC linker path failures.
+- [x decision] Keep callback-only Radau event callbacks unsupported. The public
+  event contract is prepared `Expr` over named time/state/parameter values;
+  adding Python callables would require a separate callback lifecycle/GIL
+  contract and is not part of this delivery. The unsupported capability is
+  explicit rather than silently ignored.
+- [x] Add Python `CancellationToken` transport to `solve_with_report()` and
+  release the GIL without moving the `!Send` prepared solver off its owner
+  thread. The regression requests cancellation from a second Python thread
+  while an LSODE2 Python callback is active; hard timeout remains a supervisor
+  responsibility.
+- [x] Add opt-in `PreparedStiffSolver.solve_with_report()` returning
+  solve-correlated telemetry, explicit native error kind/source chain and a
+  separate `diagnostic_only` partial trajectory; keep `solve()` unchanged.
+  Cancellation disposition is reported by the same attempt report.
+- [x] Expose BDF localized events on its accepted-step dense-output route;
+  interior terminal roots require a fresh solve because native history remains
+  at the full accepted endpoint. LSODE2 bridge/probe remains explicitly
+  unsupported. Keep supervisor hard timeout independent from solver cancellation.
+- [x] Verify Python reuses one prepared BDF symbolic route across a localized
+  terminal event and an explicit parameter-rebound interval beginning at the
+  reported event time/state. This is a fresh numerical segment, not a reuse of
+  hidden BDF history beyond the accepted endpoint.
+
+## Stiff IVP Segment API (2026-12-08)
+
+- [x] Add optional `lower_bounds` and `upper_bounds` to
+  `StiffSolverRequest.prepare`; `None` entries are unbounded and native
+  `IvpStateBounds` validation is reused; all-`None` vectors normalize to the
+  no-bounds path to avoid useless runtime checks. Added contract tests and
+  `examples/stiff_api_state_bounds.py`. Direct symbolic BE/Radau event bindings
+  are also covered above.
+- [x] Follow the [native contract and fixtures](../../src/numerical/StiffAPI/TODO.md#kithe-ivp-events-hard-bounds-and-transactional-segments-2026-12-08).
+  `StiffSegmentSession` owns the prepared route and exposes transactional
+  `try_advance`/`retry_committed`, attempt-scoped errors, solve IDs, telemetry,
+  event occurrences and diagnostic-only partial arrays. Successful committed
+  arrays are copied to detached NumPy data only when explicitly requested;
+  Python does not reproduce event localization or chain public mutators to
+  simulate rollback.
+- [x] Verify a second Python thread can signal a running native solve, including
+  a route with Python callbacks; document owner-thread execution, GIL
+  reattachment and the independent hard supervisor timeout.
+- [x] Use prepared Expr event functions over named numeric parameters. Python
+  does not accept event callables, so there is no callback lifetime/GIL path to
+  confuse with the native prepared evaluator.
+- [x] Preserve existing solve methods/result classes and expose the additive
+  session report: solve ID, cancellation disposition, typed error/source chain,
+  telemetry scope, event occurrences and diagnostic-only partial state.
+  Committed NumPy arrays are copied on explicit access and remain stable across
+  later segments.
+- [x] Add Python tests for pre-cancelled start, successful commit, invalid
+  candidate binding, committed-output preservation and retry with committed
+  parameters. Rust StiffAPI tests cover native failure/retry and terminal-event
+  transactions across all four routes.
+
 ## CorrectionNewton Continuation Follow-Up (2026-11-05)
 
 - [ ] Expose the native CorrectionNewton continuation loop through PreparedBvpSolver,

@@ -44,6 +44,10 @@ use crate::numerical::Radau::{
     RadauAotConfig, RadauConfig, RadauError, RadauExecution, RadauExecutionPolicy, RadauFrontend,
     RadauMatrixLayout, RadauProblem, RadauSolution, RadauSolver, RadauTelemetryMode,
 };
+use crate::numerical::ivp_constraints::IvpStateBounds;
+use crate::numerical::ivp_events::{
+    IvpEventDefinition, IvpEventDirection, IvpEventMonitor, IvpEventOccurrence, IvpEventOptions,
+};
 use crate::numerical::logging::SolverLogLevel;
 use crate::symbolic::codegen::rust_backend::codegen_aot_build::AotBuildProfile;
 use crate::symbolic::ivp_telemetry::{IvpLambdifyExecutionPolicy, IvpTelemetryMode};
@@ -189,7 +193,18 @@ pub struct IvpSolverOptionsSpec {
     pub telemetry: Option<IvpTelemetryModeSpec>,
     /// Shared opt-in logging threshold, independent of telemetry collection.
     pub logging: Option<SolverLogLevel>,
+    /// Optional per-component hard state bounds. Missing sides are unbounded.
+    pub state_lower_bounds: Option<Vec<f64>>,
+    pub state_upper_bounds: Option<Vec<f64>>,
+    /// Optional single event surface configured by the task document.
+    pub event: Option<IvpTaskEventSpec>,
     pub lsode2: Option<Lsode2TaskOptionsSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct IvpTaskEventSpec {
+    pub definition: IvpEventDefinition,
+    pub options: IvpEventOptions,
 }
 
 /// Telemetry spelling shared by the task-document adapters.
@@ -404,6 +419,8 @@ pub enum IvpTaskSolver {
         solver: RadauSolver,
         y0: DVector<f64>,
         parameters: Vec<f64>,
+        state_bounds: Option<IvpStateBounds>,
+        events: Option<IvpEventMonitor>,
         last_solution: Option<RadauSolution>,
     },
     /// Completed Radau result, retained for the common result adapter.
@@ -694,6 +711,7 @@ impl IvpTaskSolver {
                 y0,
                 parameters,
                 last_solution,
+                ..
             } => {
                 *parameters = values.to_vec();
                 *y0 = DVector::from_vec(initial.y0.clone());
@@ -788,11 +806,32 @@ impl IvpTaskSolver {
                 solver,
                 y0,
                 parameters,
+                state_bounds,
+                events,
                 last_solution,
             } => {
-                let solution = solver
-                    .try_solve_with_parameter_values(y0.as_slice(), parameters)
-                    .map_err(|error| IvpTaskError::Native(IvpNativeSolverError::Radau(error)))?;
+                let solution = match (events.as_mut(), state_bounds.as_ref()) {
+                    (Some(events), Some(bounds)) => solver
+                        .try_solve_with_prepared_events_and_state_bounds(
+                            y0.as_slice(),
+                            parameters,
+                            events,
+                            bounds,
+                        ),
+                    (Some(events), None) => {
+                        solver.try_solve_with_prepared_events(y0.as_slice(), parameters, events)
+                    }
+                    (None, Some(bounds)) => solver
+                        .try_solve_with_parameter_values_and_state_bounds(
+                            y0.as_slice(),
+                            parameters,
+                            bounds,
+                        ),
+                    (None, None) => {
+                        solver.try_solve_with_parameter_values(y0.as_slice(), parameters)
+                    }
+                }
+                .map_err(|error| IvpTaskError::Native(IvpNativeSolverError::Radau(error)))?;
                 *last_solution = Some(solution);
                 Ok(())
             }
@@ -818,18 +857,45 @@ impl IvpTaskSolver {
                 solver,
                 y0,
                 parameters,
+                state_bounds,
+                events,
                 last_solution,
             } => {
-                let solution = solver
-                    .try_solve_with_cancellation_token(y0.as_slice(), parameters, cancellation)
-                    .map_err(|error| match error {
-                        RadauCancellationError::Cancelled { snapshot } => {
-                            IvpTaskError::Native(IvpNativeSolverError::RadauCancelled { snapshot })
-                        }
-                        RadauCancellationError::Solver(error) => {
-                            IvpTaskError::Native(IvpNativeSolverError::Radau(error))
-                        }
-                    })?;
+                let result = match (events.as_mut(), state_bounds.as_ref()) {
+                    (Some(events), Some(bounds)) => solver
+                        .try_solve_with_prepared_events_and_state_bounds_and_cancellation(
+                            y0.as_slice(),
+                            parameters,
+                            events,
+                            bounds,
+                            cancellation,
+                        ),
+                    (Some(events), None) => solver.try_solve_with_prepared_events_and_cancellation(
+                        y0.as_slice(),
+                        parameters,
+                        events,
+                        cancellation,
+                    ),
+                    (None, Some(bounds)) => solver.try_solve_with_cancellation_and_state_bounds(
+                        y0.as_slice(),
+                        parameters,
+                        bounds,
+                        cancellation,
+                    ),
+                    (None, None) => solver.try_solve_with_cancellation_token(
+                        y0.as_slice(),
+                        parameters,
+                        cancellation,
+                    ),
+                };
+                let solution = result.map_err(|error| match error {
+                    RadauCancellationError::Cancelled { snapshot } => {
+                        IvpTaskError::Native(IvpNativeSolverError::RadauCancelled { snapshot })
+                    }
+                    RadauCancellationError::Solver(error) => {
+                        IvpTaskError::Native(IvpNativeSolverError::Radau(error))
+                    }
+                })?;
                 *last_solution = Some(solution);
                 Ok(())
             }
@@ -893,9 +959,19 @@ impl IvpTaskSolver {
             Self::BackwardEuler(solver) => Some(solver.status().as_str().to_owned()),
             Self::Lsode2(solver) => Some(solver.status().to_owned()),
             Self::Radau {
-                last_solution: Some(_),
+                last_solution: Some(solution),
                 ..
-            } => Some("finished".to_owned()),
+            } => Some(
+                match solution.termination_reason() {
+                    crate::numerical::Radau::RadauTerminationReason::IntervalCompleted => {
+                        "finished"
+                    }
+                    crate::numerical::Radau::RadauTerminationReason::TerminalEvent => {
+                        "stopped_by_event"
+                    }
+                }
+                .to_owned(),
+            ),
             Self::Radau { .. } => Some("prepared".to_owned()),
             Self::RadauSolution(_) => Some("finished".to_owned()),
         }
@@ -905,6 +981,26 @@ impl IvpTaskSolver {
     fn status_code(&self) -> Option<IvpRunStatus> {
         self.status()
             .map(|status| IvpRunStatus::from_label(&status))
+    }
+
+    fn event_occurrences(&self) -> Option<Vec<IvpEventOccurrence>> {
+        match self {
+            Self::Bdf(solver) if solver.events_configured() => {
+                Some(solver.event_occurrences().unwrap_or_default().to_vec())
+            }
+            Self::BackwardEuler(solver) if solver.events_configured() => {
+                Some(solver.event_occurrences().to_vec())
+            }
+            Self::Lsode2(solver) => solver
+                .events_configured()
+                .then(|| solver.event_occurrences().unwrap_or_default().to_vec()),
+            Self::Radau {
+                last_solution: Some(solution),
+                events: Some(_),
+                ..
+            } => Some(solution.event_occurrences().to_vec()),
+            _ => None,
+        }
     }
 
     /// Preserve the solver-owned result shape where possible. In particular,
@@ -936,6 +1032,7 @@ pub enum IvpRunStatus {
     Finished,
     Failed,
     StoppedByCondition,
+    StoppedByEvent,
     Unknown(String),
 }
 
@@ -948,6 +1045,7 @@ impl IvpRunStatus {
             value if value == "finished" || value.starts_with("finished_") => Self::Finished,
             value if value == "failed" || value.starts_with("failed_") => Self::Failed,
             "stopped_by_condition" => Self::StoppedByCondition,
+            "stopped_by_event" | "finished_native_terminal_event" => Self::StoppedByEvent,
             other => Self::Unknown(other.to_string()),
         }
     }
@@ -978,6 +1076,9 @@ pub struct IvpTaskRunResult {
     /// Common solve-level view built only from native telemetry already
     /// collected by the selected route. Missing fields remain unavailable.
     pub telemetry: Option<IvpTaskTelemetrySnapshot>,
+    /// Event occurrences from the just-completed solve, present only when the
+    /// task explicitly configured an event surface.
+    pub event_occurrences: Option<Vec<IvpEventOccurrence>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -1549,6 +1650,21 @@ fn validate_solver_options(
     options: &IvpSolverOptionsSpec,
 ) -> Result<(), IvpTaskError> {
     let method_name = ivp_method_name(method);
+    if matches!(method, IvpMethodSpec::NonStiff(_))
+        && (options.state_lower_bounds.is_some()
+            || options.state_upper_bounds.is_some()
+            || options.event.is_some())
+    {
+        let option = if options.event.is_some() {
+            "event_expression"
+        } else {
+            "state_lower_bounds/state_upper_bounds"
+        };
+        return Err(IvpTaskError::UnsupportedOption {
+            method: method_name.to_string(),
+            option: option.to_string(),
+        });
+    }
     let unsupported = match method {
         IvpMethodSpec::NonStiff(_) => [
             (options.symbolic_assembly.is_some(), "symbolic_frontend"),
@@ -1713,6 +1829,54 @@ fn validate_ivp_task_spec(spec: &IvpTaskSpec) -> Result<(), IvpTaskError> {
             field: "solver_options.max_iterations".to_string(),
             message: "must be greater than zero".to_string(),
         });
+    }
+    if spec.continuation.is_some()
+        && (spec.solver_options.event.is_some()
+            || spec.solver_options.state_lower_bounds.is_some()
+            || spec.solver_options.state_upper_bounds.is_some())
+    {
+        return Err(IvpTaskError::UnsupportedOption {
+            method: ivp_method_name(&spec.solver.method).to_string(),
+            option: "event/bounds with parameter continuation (segment lifecycle is not defined)"
+                .to_string(),
+        });
+    }
+    if let Some(lower) = &spec.solver_options.state_lower_bounds {
+        if lower.len() != spec.equations.unknowns.len()
+            || lower.iter().any(|bound| !bound.is_finite())
+        {
+            return Err(IvpTaskError::InvalidConfiguration {
+                field: "solver_options.state_lower_bounds".to_string(),
+                message: format!(
+                    "expected {} finite values matching the IVP state dimension",
+                    spec.equations.unknowns.len()
+                ),
+            });
+        }
+    }
+    if let Some(upper) = &spec.solver_options.state_upper_bounds {
+        if upper.len() != spec.equations.unknowns.len()
+            || upper.iter().any(|bound| !bound.is_finite())
+        {
+            return Err(IvpTaskError::InvalidConfiguration {
+                field: "solver_options.state_upper_bounds".to_string(),
+                message: format!(
+                    "expected {} finite values matching the IVP state dimension",
+                    spec.equations.unknowns.len()
+                ),
+            });
+        }
+    }
+    if let (Some(lower), Some(upper)) = (
+        &spec.solver_options.state_lower_bounds,
+        &spec.solver_options.state_upper_bounds,
+    ) {
+        if let Some(component) = lower.iter().zip(upper).position(|(lo, hi)| lo > hi) {
+            return Err(IvpTaskError::InvalidConfiguration {
+                field: "solver_options.state_lower_bounds/state_upper_bounds".to_string(),
+                message: format!("lower bound exceeds upper bound at component {component}"),
+            });
+        }
     }
     if let Some(continuation) = &spec.continuation {
         if continuation.value_grid.is_empty()
@@ -1936,6 +2100,7 @@ fn build_ivp_solver_from_spec_impl(spec: &IvpTaskSpec) -> Result<IvpTaskSolver, 
     }
 
     let y0 = DVector::from_vec(spec.initial_conditions.y0.clone());
+    let state_bounds = state_bounds_from_options(&spec.solver_options)?;
     let method = &spec.solver.method;
     match method {
         IvpMethodSpec::NonStiff(_) => {
@@ -2042,6 +2207,19 @@ fn build_ivp_solver_from_spec_impl(spec: &IvpTaskSpec) -> Result<IvpTaskSolver, 
                 .matrix_layout
                 .unwrap_or(Lsode2LinearSystemStructure::Dense);
             let mut solver = BdfOdeSolver::new_with_options(options);
+            if let Some(bounds) = state_bounds {
+                solver
+                    .try_set_state_bounds(Some(bounds))
+                    .map_err(|error| IvpTaskError::Native(IvpNativeSolverError::Bdf(error)))?;
+            }
+            if let Some(event) = &spec.solver_options.event {
+                solver
+                    .try_set_events(vec![event.definition.clone()], event.options)
+                    .map_err(|error| IvpTaskError::InvalidConfiguration {
+                        field: "solver_options.event_expression".to_string(),
+                        message: error.to_string(),
+                    })?;
+            }
             match matrix_layout {
                 Lsode2LinearSystemStructure::Dense => {}
                 Lsode2LinearSystemStructure::Sparse => {
@@ -2116,6 +2294,19 @@ fn build_ivp_solver_from_spec_impl(spec: &IvpTaskSpec) -> Result<IvpTaskSolver, 
                     .try_set_parameter_values(DVector::from_vec(parameter_values_for_spec(spec)?))
                     .map_err(|error| {
                         IvpTaskError::Native(IvpNativeSolverError::BackwardEuler(error))
+                    })?;
+            }
+            if let Some(bounds) = state_bounds {
+                solver.try_set_state_bounds(Some(bounds)).map_err(|error| {
+                    IvpTaskError::Native(IvpNativeSolverError::BackwardEuler(error))
+                })?;
+            }
+            if let Some(event) = &spec.solver_options.event {
+                solver
+                    .try_set_events(vec![event.definition.clone()], event.options)
+                    .map_err(|error| IvpTaskError::InvalidConfiguration {
+                        field: "solver_options.event_expression".to_string(),
+                        message: error.to_string(),
                     })?;
             }
             Ok(IvpTaskSolver::BackwardEuler(solver))
@@ -2208,10 +2399,22 @@ fn build_ivp_solver_from_spec_impl(spec: &IvpTaskSpec) -> Result<IvpTaskSolver, 
             .with_parameter_names(spec.equations.parameter_names.clone());
             let solver = RadauSolver::prepare(problem, config)
                 .map_err(|error| IvpTaskError::Native(IvpNativeSolverError::Radau(error)))?;
+            let events = spec
+                .solver_options
+                .event
+                .as_ref()
+                .map(|event| solver.prepare_events(vec![event.definition.clone()], event.options))
+                .transpose()
+                .map_err(|error| IvpTaskError::InvalidConfiguration {
+                    field: "solver_options.event_expression".to_string(),
+                    message: error.to_string(),
+                })?;
             Ok(IvpTaskSolver::Radau {
                 solver,
                 y0,
                 parameters: parameter_values_for_spec(spec)?,
+                state_bounds,
+                events,
                 last_solution: None,
             })
         }
@@ -2222,9 +2425,51 @@ fn build_ivp_solver_from_spec_impl(spec: &IvpTaskSpec) -> Result<IvpTaskSolver, 
             if let Some(level) = spec.solver_options.logging {
                 solver.set_logging_level(level);
             }
+            if let Some(bounds) = state_bounds {
+                solver
+                    .try_set_state_bounds(Some(bounds))
+                    .map_err(|error| IvpTaskError::Native(IvpNativeSolverError::Lsode2(error)))?;
+            }
+            if let Some(event) = &spec.solver_options.event {
+                solver
+                    .try_set_events(vec![event.definition.clone()], event.options)
+                    .map_err(|error| IvpTaskError::InvalidConfiguration {
+                        field: "solver_options.event_expression".to_string(),
+                        message: error.to_string(),
+                    })?;
+            }
             Ok(IvpTaskSolver::Lsode2(solver))
         }
     }
+}
+
+fn state_bounds_from_options(
+    options: &IvpSolverOptionsSpec,
+) -> Result<Option<IvpStateBounds>, IvpTaskError> {
+    if options.state_lower_bounds.is_none() && options.state_upper_bounds.is_none() {
+        return Ok(None);
+    }
+    let dimension = options
+        .state_lower_bounds
+        .as_ref()
+        .or(options.state_upper_bounds.as_ref())
+        .map_or(0, Vec::len);
+    let lower = options
+        .state_lower_bounds
+        .as_ref()
+        .map(|values| values.iter().copied().map(Some).collect())
+        .unwrap_or_else(|| vec![None; dimension]);
+    let upper = options
+        .state_upper_bounds
+        .as_ref()
+        .map(|values| values.iter().copied().map(Some).collect())
+        .unwrap_or_else(|| vec![None; dimension]);
+    IvpStateBounds::try_new(lower, upper)
+        .map(Some)
+        .map_err(|error| IvpTaskError::InvalidConfiguration {
+            field: "solver_options.state_lower_bounds/state_upper_bounds".to_string(),
+            message: error.to_string(),
+        })
 }
 
 /// Translate the common task-document AOT policy into the shared generated-IVP
@@ -2544,6 +2789,7 @@ fn continuation_task_result(
         trajectory: last.trajectory.clone(),
         continuation: Some(continuation),
         telemetry: None,
+        event_occurrences: None,
     })
 }
 
@@ -2586,6 +2832,7 @@ fn run_ivp_task_single(
     let status = solver.status();
     let status_code = solver.status_code();
     let trajectory = solver.trajectory();
+    let event_occurrences = solver.event_occurrences();
     let plan = spec.postprocessing.to_plan("ivp_result.csv");
     if !plan.actions.is_empty() {
         let dataset = PostprocessDataset::new(
@@ -2614,6 +2861,7 @@ fn run_ivp_task_single(
         trajectory,
         continuation: None,
         telemetry,
+        event_occurrences,
     })
 }
 
@@ -3125,6 +3373,7 @@ fn parse_solver_options(
     let common_execution_policy = parse_common_execution_policy(section)?;
     let common_telemetry = parse_common_telemetry(section)?;
     let common_logging = parse_common_logging(section)?;
+    let event = parse_task_event(section)?;
     let mut lsode2 = parse_lsode2_options(section)?;
 
     // Normalize common and LSODE2-prefixed spellings before dispatch. The
@@ -3165,8 +3414,92 @@ fn parse_solver_options(
         execution_policy: common_execution_policy,
         telemetry: common_telemetry,
         logging: common_logging,
+        state_lower_bounds: get_optional_float_list(section, "state_lower_bounds")?,
+        state_upper_bounds: get_optional_float_list(section, "state_upper_bounds")?,
+        event,
         lsode2,
     })
+}
+
+fn parse_task_event(section: &GenericSectionMap) -> Result<Option<IvpTaskEventSpec>, IvpTaskError> {
+    const MAX_TASK_EVENT_OCCURRENCES: usize = 4096;
+    const FIELDS: [&str; 7] = [
+        "event_id",
+        "event_direction",
+        "event_terminal",
+        "event_time_tolerance",
+        "event_max_localization_iterations",
+        "event_max_occurrences",
+        "event_expression",
+    ];
+    let expression = get_optional_string(section, "event_expression", "solver_options")?;
+    let Some(expression) = expression else {
+        if FIELDS.iter().any(|field| section.contains_key(*field)) {
+            return Err(IvpTaskError::MissingField {
+                section: "solver_options".to_string(),
+                field: "event_expression".to_string(),
+            });
+        }
+        return Ok(None);
+    };
+
+    let expr =
+        crate::symbolic::parse_expr::parse_expression_func(0, &expression).map_err(|message| {
+            IvpTaskError::InvalidField {
+                section: "solver_options".to_string(),
+                field: "event_expression".to_string(),
+                message,
+            }
+        })?;
+    let id = get_optional_string(section, "event_id", "solver_options")?
+        .unwrap_or_else(|| "event".to_string());
+    let direction = match get_optional_string(section, "event_direction", "solver_options")?
+        .unwrap_or_else(|| "either".to_string())
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "rising" => IvpEventDirection::Rising,
+        "falling" => IvpEventDirection::Falling,
+        "either" => IvpEventDirection::Either,
+        other => {
+            return Err(IvpTaskError::InvalidField {
+                section: "solver_options".to_string(),
+                field: "event_direction".to_string(),
+                message: format!("unknown event direction `{other}` (use rising, falling, either)"),
+            });
+        }
+    };
+    let time_tolerance = get_optional_float(section, "event_time_tolerance")?.unwrap_or(1e-8);
+    let max_localization_iterations =
+        get_optional_usize(section, "event_max_localization_iterations")?.unwrap_or(64);
+    let max_occurrences = get_optional_usize(section, "event_max_occurrences")?.unwrap_or(128);
+    if max_occurrences > MAX_TASK_EVENT_OCCURRENCES {
+        return Err(IvpTaskError::InvalidField {
+            section: "solver_options".to_string(),
+            field: "event_max_occurrences".to_string(),
+            message: format!("must not exceed {MAX_TASK_EVENT_OCCURRENCES}"),
+        });
+    }
+    let options =
+        IvpEventOptions::try_new(time_tolerance, max_localization_iterations, max_occurrences)
+            .map_err(|error| IvpTaskError::InvalidField {
+                section: "solver_options".to_string(),
+                field:
+                    "event_time_tolerance/event_max_localization_iterations/event_max_occurrences"
+                        .to_string(),
+                message: error.to_string(),
+            })?;
+
+    Ok(Some(IvpTaskEventSpec {
+        definition: IvpEventDefinition::new(
+            id,
+            expr,
+            direction,
+            get_optional_bool(section, "event_terminal")?.unwrap_or(true),
+        ),
+        options,
+    }))
 }
 
 fn validate_ivp_option_dependencies(
@@ -3978,6 +4311,18 @@ fn get_optional_float(
                 });
             }
             Ok(Some(value_to_float(&values[0], "solver_options", field)?))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn get_optional_float_list(
+    section: &GenericSectionMap,
+    field: &str,
+) -> Result<Option<Vec<f64>>, IvpTaskError> {
+    match section.get(field) {
+        Some(Some(values)) if !values.is_empty() => {
+            values_to_float_list(values, "solver_options", field).map(Some)
         }
         _ => Ok(None),
     }

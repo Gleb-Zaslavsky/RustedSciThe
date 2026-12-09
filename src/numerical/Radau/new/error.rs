@@ -4,6 +4,8 @@
 
 use thiserror::Error;
 
+use crate::numerical::ivp_constraints::IvpStateBoundViolation;
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RadauCancellationState {
     pub(crate) t: f64,
@@ -143,6 +145,10 @@ pub(crate) enum RadauError {
     OutputTimeOutsideInterval { t: f64 },
     #[error("dense output segment is invalid")]
     InvalidDenseOutput,
+    #[error("Radau event processing failed: {0}")]
+    EventProcessing(String),
+    #[error("{0}")]
+    StateBoundViolation(IvpStateBoundViolation),
     #[error("Radau AOT lifecycle failed: {message}")]
     AotLifecycle { message: String },
     #[error("Radau solve cancelled")]

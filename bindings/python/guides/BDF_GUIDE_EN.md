@@ -54,6 +54,14 @@ prepared Python callback route.
 
 ## AOT, telemetry and errors
 
+Optional native output sampling is requested at construction with either
+`sample_count` or `sample_times` (not both). The returned `BdfSolution` keeps
+the adaptive accepted-step trajectory in `times()`/`states()` and exposes
+Nordsieck-evaluated output separately through `sampled_times()` and
+`sampled_states()`. These are native BDF continuous-extension values, not
+linear interpolation over the retained nodes. Early termination returns only
+the requested sample prefix reached by the solve.
+
 For one cold solve, AOT compilation may cost more than it saves. The shared
 native lifecycle supports BuildIfMissing, RequirePrebuilt and RebuildAlways;
 configure its compiler, profile and artifact directory through `SolverOptions`.

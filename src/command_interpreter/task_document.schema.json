@@ -131,7 +131,16 @@
         "lsode2_stop_variable": { "type": "string" },
         "lsode2_stop_comparator": { "type": "string" },
         "lsode2_stop_target": { "type": "number" },
-        "lsode2_stop_tolerance": { "type": "number" }
+        "lsode2_stop_tolerance": { "type": "number" },
+        "state_lower_bounds": { "$ref": "#/$defs/numberOrNumberArray" },
+        "state_upper_bounds": { "$ref": "#/$defs/numberOrNumberArray" },
+        "event_expression": { "type": "string" },
+        "event_id": { "type": "string" },
+        "event_direction": { "enum": ["rising", "falling", "either"] },
+        "event_terminal": { "type": "boolean" },
+        "event_time_tolerance": { "type": "number", "exclusiveMinimum": 0 },
+        "event_max_localization_iterations": { "type": "integer", "minimum": 1 },
+        "event_max_occurrences": { "type": "integer", "minimum": 1, "maximum": 4096 }
       },
       "additionalProperties": false
     },

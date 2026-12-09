@@ -1,5 +1,15 @@
 # Stiff API
 
+Stiff requests preserve each method's output contract. BDF and native LSODE2
+accept either `sample_count` or `sample_times` and expose native Nordsieck
+samples separately from the accepted-step trajectory. LSODE2 bridge/probe
+routes reject this native-only output mode. Radau requests use
+`output="sampled"` with either `sample_count` or `sample_times` and evaluate
+through collocation dense output. Backward Euler instead offers explicit
+post-solve piecewise-linear resampling over its retained trajectory; it does
+not alter the fixed-step solve. None of these options constrain adaptive
+internal steps or add RHS/Jacobian evaluations.
+
 For pre-preparation named-expression aliases across all four IVP routes, see
 the [symbolic substitutions guide](SYMBOLIC_SUBSTITUTIONS_GUIDE_EN.md).
 
@@ -52,6 +62,24 @@ solver-specific request factory when constructing the calculation, then keep
 the prepared object behind the application's solver boundary. Python does not
 reimplement numerical stepping or callback scheduling.
 
+## Hard state bounds
+
+`prepare(lower_bounds=..., upper_bounds=...)` optionally applies component-wise
+hard limits to BDF, Radau, Backward Euler and LSODE2. Each list has one entry per
+state; use `None` for an unbounded side. Bounds are validated before the first
+numerical callback. An invalid initial or trial state produces a typed error;
+the facade does not clip or project values. Omitting both arguments preserves
+the native route behavior and adds no bound checks. Lists containing only
+`None` are normalized to the same disabled path.
+
+```python
+request = StiffSolverRequest.bdf(
+    [Expr.parse("-y")], ["y"], "t", [1.0], 0.0, 0.1, 0.01
+)
+prepared = request.prepare(lower_bounds=[0.0], upper_bounds=[1.0])
+solution = prepared.solve()
+```
+
 After a solve, `PreparedStiffSolver.status` exposes the selected solver's
 native status when available. `trajectory_arrays()` explicitly copies the
 retained BDF, Backward Euler or LSODE2 trajectory into owned NumPy arrays with
@@ -65,6 +93,22 @@ at the top level, while the selected solver's native counters, timings, report
 and AOT details remain nested under its solver key. Metric names are not merged
 across solver families. Radau telemetry is obtained from the `RadauSolution`
 returned by `solve()`.
+
+`solve_with_report()` is the explicit diagnostic alternative to `solve()`. It
+returns a mapping containing `solve_id`, `completed`, scope-labelled telemetry,
+and either the ordinary solver result or a typed error summary (`category`,
+`native_kind`, message and source chain). On failure, an available trajectory
+is returned separately as `partial_trajectory` with `diagnostic_only=True`;
+it is never placed in the successful `result` field. The `solve_id` is repeated
+in the telemetry and partial-trajectory mappings. `event_occurrences` is reset
+and captured for this attempt (`None` when the selected route has no event
+monitor). Python callback exceptions, when present, are retained in
+`python_callback_error`. Pass a `CancellationToken` to request cooperative
+cancellation from another Python thread; the native solve releases the GIL
+while running and Python callbacks reattach it as needed. The report's
+`cancellation` field distinguishes a request observed by the solver from a
+request arriving after completion. This is not a hard timeout: keep the
+external supervisor timeout as the final process-level limit.
 
 `StiffPostprocessPlan` is a thin Python builder over the core Rust output plan.
 It can write CSV/text, a compact report, Plotters/Gnuplot images or a terminal
@@ -157,3 +201,54 @@ selects among the stiff solvers for an exact two-species reaction chain. They
 print results for orientation; they are not performance benchmarks.
 `examples/stiff_api_parameter_rebind.py` also demonstrates a fresh solve with
 a replacement initial state across all four solver routes.
+
+## Localized Events (Pilot)
+
+The prepared StiffAPI exposes native scalar-event localization for Radau,
+Backward Euler and LSODE2's `native_solve` route. Configure
+`IvpEvent(id, expression, direction,
+terminal=False)` with `IvpEventOptions(time_tolerance, ...)` through
+`prepared.try_set_events(...)`; after a solve, `prepared.event_occurrences`
+returns the bounded occurrences for that attempt. Clear the monitor with
+`prepared.clear_events()`. Event expressions use the native Expr evaluator and
+are independent of the RHS AOT/Lambdify route. BDF uses its accepted-step
+Nordsieck interpolant; after a terminal root its internal history is ahead of
+the published root, so continue only from a fresh solve. LSODE2 bridge and
+probe routes report `event_capability == "unsupported"` and reject event
+setup instead of silently ignoring it. A terminal LSODE2 event truncates the
+published trajectory and sets status `finished_native_terminal_event`; because
+its internal multistep history remains at the accepted step endpoint, this
+result cannot be continued. Use an explicit fresh restart for another segment.
+See `examples/stiff_api_events.py`. Event detection brackets accepted-step
+endpoint sign changes; tangencies or multiple roots inside one
+accepted step are not guaranteed to be found.
+The same Expr event objects are available on the direct symbolic
+`RadauSolver` and `BackwardEulerSolver` wrappers; callback-only Radau does not
+accept them because it has no declared symbolic event namespace.
+
+## Transactional Segments
+
+Use `request.prepare_segment_session(initial_time, initial_state,
+parameter_values, ...)` when a failed or cancelled candidate must not replace
+the last successful result. The request is transferred to the session and is
+no longer used separately. Configure optional `IvpEvent` definitions with
+`try_set_events`.
+
+`try_advance(t_end, parameter_values, cancellation=None)` starts a candidate
+from the last published point and takes the complete replacement parameter
+vector. It returns an attempt-report dictionary whose `termination` is
+`time_bound_reached` or `terminal_event` on success and `None` on failure or
+cancellation. Success publishes the new
+arrays, parameters and event occurrences together; failure/cancellation keeps
+the previous publication and reports typed error, telemetry and any
+diagnostic-only partial trajectory. `last_committed_arrays()` returns `None`
+before the first successful segment, then detached NumPy copies of the last
+published mesh and solution matrix.
+`retry_committed(t_end)` starts a fresh attempt from the saved point and
+parameters; committed event hits are available as `committed_event_occurrences`.
+
+A pre-requested `CancellationToken` stops the candidate before applying its
+state or parameter binding. The contract is transactional for published state,
+not bit-exact rollback of hidden BDF/LSODE2 multistep or controller history:
+after failure, the next segment is a fresh numerical restart. Existing
+mutating `PreparedStiffSolver` methods retain their prior semantics.

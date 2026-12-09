@@ -2,6 +2,16 @@ use core::fmt::Display;
 
 use crate::Utils::plots::plots;
 use crate::numerical::CancellationToken;
+use crate::numerical::interpolation::trajectory_sampling::{
+    LinearResampleError, SampleGrid, linear_resample,
+};
+use crate::numerical::ivp_constraints::{
+    IvpStateBoundViolation, IvpStateBounds, IvpStateBoundsConfigError,
+};
+use crate::numerical::ivp_events::{
+    IvpEventConfigError, IvpEventDefinition, IvpEventEvaluationError, IvpEventMonitor,
+    IvpEventOccurrence, IvpEventOptions, IvpEventScanError, PreparedIvpEvents,
+};
 /// Backward Euler method for solving systems of ordinary differential equation
 /// Newton-Raphson calculation on each step of the method is made by using the analytic jacobian
 pub mod NR_for_Euler;
@@ -15,6 +25,13 @@ pub mod prelude {
         BE, BeCancelledSnapshot, BeContinuationStatistics, BeDetailedStatistics, BeError,
         BeSolverOptions, BeStatus, BeSymbolicAssemblyBackend, BeTelemetryMode,
         DEFAULT_BE_MAX_STEPS,
+    };
+    pub use crate::numerical::ivp_constraints::{
+        IvpStateBoundViolation, IvpStateBounds, IvpStateBoundsConfigError,
+    };
+    pub use crate::numerical::ivp_events::{
+        IvpEventConfigError, IvpEventDefinition, IvpEventDirection, IvpEventEvaluationError,
+        IvpEventOccurrence, IvpEventOptions,
     };
     pub use crate::numerical::logging::SolverLogLevel;
     pub use crate::symbolic::symbolic_engine::Expr;
@@ -109,6 +126,8 @@ pub enum BeStatus {
     Finished,
     /// Stopped at a configured sampled stop condition.
     StoppedByCondition,
+    /// Stopped after localizing a terminal event on an accepted step.
+    StoppedByEvent,
     /// Integration failed.
     Failed,
     /// Integration stopped at a safe boundary after cancellation.
@@ -122,6 +141,7 @@ impl BeStatus {
             Self::Running => "running",
             Self::Finished => "finished",
             Self::StoppedByCondition => "stopped_by_condition",
+            Self::StoppedByEvent => "stopped_by_event",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
         }
@@ -131,12 +151,18 @@ impl BeStatus {
 #[derive(Debug)]
 pub enum BeError {
     InvalidConfiguration(&'static str),
+    StateBoundsConfiguration(IvpStateBoundsConfigError),
+    StateBoundViolation(IvpStateBoundViolation),
+    EventConfiguration(IvpEventConfigError),
+    EventEvaluation(IvpEventEvaluationError),
+    EventScan(IvpEventScanError<std::convert::Infallible>),
     Backend(IvpBackendError),
     GeneratedBackend(SymbolicIvpGeneratedError),
     Newton(NreError),
     StepUnderflow { time: f64, step: f64 },
     StepLimit { max_steps: usize },
     Cancelled { snapshot: Box<BeCancelledSnapshot> },
+    Sampling(LinearResampleError),
 }
 
 /// Last accepted Backward Euler state retained on cooperative cancellation.
@@ -161,6 +187,7 @@ pub struct BeCancelledSnapshot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BeFailureKind {
     Configuration,
+    Event,
     Backend,
     GeneratedBackend,
     Newton,
@@ -173,12 +200,18 @@ impl BeError {
     fn failure_kind(&self) -> BeFailureKind {
         match self {
             Self::InvalidConfiguration(_) => BeFailureKind::Configuration,
+            Self::StateBoundsConfiguration(_) => BeFailureKind::Configuration,
+            Self::StateBoundViolation(_) => BeFailureKind::Newton,
+            Self::EventConfiguration(_) | Self::EventEvaluation(_) | Self::EventScan(_) => {
+                BeFailureKind::Event
+            }
             Self::Backend(_) => BeFailureKind::Backend,
             Self::GeneratedBackend(_) => BeFailureKind::GeneratedBackend,
             Self::Newton(_) => BeFailureKind::Newton,
             Self::StepUnderflow { .. } => BeFailureKind::StepUnderflow,
             Self::StepLimit { .. } => BeFailureKind::StepLimit,
             Self::Cancelled { .. } => BeFailureKind::Cancelled,
+            Self::Sampling(_) => BeFailureKind::Configuration,
         }
     }
 }
@@ -231,6 +264,7 @@ pub struct BeDetailedStatistics {
     pub parameter_bind_ms_total: f64,
     /// Failed BE operations classified by their returned error type.
     pub configuration_failures: usize,
+    pub event_failures: usize,
     pub backend_failures: usize,
     pub generated_backend_failures: usize,
     pub newton_failures: usize,
@@ -282,6 +316,7 @@ impl BeDetailedStatistics {
     pub(crate) fn record_failure(&mut self, kind: BeFailureKind) {
         let count = match kind {
             BeFailureKind::Configuration => &mut self.configuration_failures,
+            BeFailureKind::Event => &mut self.event_failures,
             BeFailureKind::Backend => &mut self.backend_failures,
             BeFailureKind::GeneratedBackend => &mut self.generated_backend_failures,
             BeFailureKind::Newton => &mut self.newton_failures,
@@ -350,6 +385,19 @@ impl std::fmt::Display for BeError {
             Self::InvalidConfiguration(message) => {
                 write!(f, "invalid Backward Euler configuration: {message}")
             }
+            Self::StateBoundsConfiguration(error) => {
+                write!(f, "invalid Backward Euler state bounds: {error}")
+            }
+            Self::StateBoundViolation(violation) => write!(f, "{violation}"),
+            Self::EventConfiguration(error) => {
+                write!(f, "invalid Backward Euler event configuration: {error}")
+            }
+            Self::EventEvaluation(error) => {
+                write!(f, "Backward Euler event evaluation failed: {error}")
+            }
+            Self::EventScan(error) => {
+                write!(f, "Backward Euler accepted-step event scan failed: {error}")
+            }
             Self::Backend(error) => write!(f, "Backward Euler backend failed: {error}"),
             Self::GeneratedBackend(error) => {
                 write!(f, "Backward Euler generated backend failed: {error}")
@@ -369,6 +417,7 @@ impl std::fmt::Display for BeError {
                 "Backward Euler solve cancelled at t={} after {} accepted step(s)",
                 snapshot.current_time, snapshot.completed_steps
             ),
+            Self::Sampling(error) => write!(f, "Backward Euler output sampling failed: {error}"),
         }
     }
 }
@@ -379,6 +428,12 @@ impl std::error::Error for BeError {
             Self::Backend(error) => Some(error),
             Self::GeneratedBackend(error) => Some(error),
             Self::Newton(error) => Some(error),
+            Self::StateBoundsConfiguration(error) => Some(error),
+            Self::StateBoundViolation(error) => Some(error),
+            Self::EventConfiguration(error) => Some(error),
+            Self::EventEvaluation(error) => Some(error),
+            Self::EventScan(error) => Some(error),
+            Self::Sampling(error) => Some(error),
             _ => None,
         }
     }
@@ -624,6 +679,9 @@ pub struct BE {
     telemetry_mode: BeTelemetryMode,
     logging_level: SolverLogLevel,
     telemetry_locked: bool,
+    state_bounds: Option<IvpStateBounds>,
+    event_monitor: Option<IvpEventMonitor>,
+    event_previous_state: Vec<f64>,
 }
 impl Display for BE {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -673,6 +731,9 @@ impl BE {
             telemetry_mode: BeTelemetryMode::Off,
             logging_level: SolverLogLevel::Off,
             telemetry_locked: false,
+            state_bounds: None,
+            event_monitor: None,
+            event_previous_state: Vec::new(),
         }
     }
 
@@ -767,7 +828,7 @@ impl BE {
         let mut report = self.get_statistics().table_report();
         let detailed = self.detailed_statistics();
         report.push_str(&format!(
-            "\ntelemetry={}; continuation: attempts={} completed={} failures={} elapsed_ms_total={:.6}\nBE work: parameter_bind_attempts={} parameter_bind_successes={} parameter_bind_failures={} parameter_bind_ms={:.6} failures=[configuration:{},backend:{},generated_backend:{},newton:{},step_underflow:{},step_limit:{}] fd_rhs={} factorization_calls={} factorization_ms={:.6} linear_solve_calls={} linear_solve_ms={:.6} accepted_steps={} failed_steps={} output_assembly_calls={} output_assembly_ms={:.6}",
+            "\ntelemetry={}; continuation: attempts={} completed={} failures={} elapsed_ms_total={:.6}\nBE work: parameter_bind_attempts={} parameter_bind_successes={} parameter_bind_failures={} parameter_bind_ms={:.6} failures=[configuration:{},event:{},backend:{},generated_backend:{},newton:{},step_underflow:{},step_limit:{}] fd_rhs={} factorization_calls={} factorization_ms={:.6} linear_solve_calls={} linear_solve_ms={:.6} accepted_steps={} failed_steps={} output_assembly_calls={} output_assembly_ms={:.6}",
             match self.telemetry_mode {
                 BeTelemetryMode::Off => "off",
                 BeTelemetryMode::Counters => "counters",
@@ -783,6 +844,7 @@ impl BE {
             detailed.parameter_bind_failures,
             detailed.parameter_bind_ms_total,
             detailed.configuration_failures,
+            detailed.event_failures,
             detailed.backend_failures,
             detailed.generated_backend_failures,
             detailed.newton_failures,
@@ -830,6 +892,33 @@ impl BE {
         }
         self.max_steps = max_steps;
         Ok(())
+    }
+
+    /// Configures optional hard state bounds. Every RHS/Jacobian evaluation,
+    /// including the legacy step-size probe and finite-difference probes, is
+    /// guarded before callback execution. No state is clipped or projected.
+    pub fn try_set_state_bounds(&mut self, bounds: Option<IvpStateBounds>) -> Result<(), BeError> {
+        if let Some(bounds) = &bounds {
+            bounds
+                .validate_dimension(self.y0.len())
+                .map_err(BeError::StateBoundsConfiguration)?;
+            if let Some(violation) = bounds.violation(self.t0, self.y0.as_slice()) {
+                return Err(BeError::StateBoundViolation(violation));
+            }
+            if let Some(violation) = bounds.violation(self.t, self.y.as_slice()) {
+                return Err(BeError::StateBoundViolation(violation));
+            }
+        }
+        self.newton
+            .try_set_state_bounds(bounds.clone())
+            .map_err(BeError::Newton)?;
+        self.state_bounds = bounds;
+        Ok(())
+    }
+
+    pub fn with_state_bounds(mut self, bounds: IvpStateBounds) -> Result<Self, BeError> {
+        self.try_set_state_bounds(Some(bounds))?;
+        Ok(self)
     }
 
     /// Returns the telemetry mode selected for this solver.
@@ -1000,6 +1089,7 @@ impl BE {
         t_bound: f64,
         y0: DVector<f64>,
     ) -> Result<(), BeError> {
+        self.validate_state_against_bounds(t0, &y0)?;
         validate_be_configuration(
             Some(eq_system.len()),
             &values,
@@ -1021,7 +1111,7 @@ impl BE {
             h,
             t_bound,
         );
-        self.reset_initial_state(nr, h, t0, t_bound, y0);
+        self.reset_initial_state(nr, h, t0, t_bound, y0)?;
         Ok(())
     }
 
@@ -1044,6 +1134,7 @@ impl BE {
         F: Fn(f64, &DVector<f64>) -> DVector<f64> + Send + Sync + 'static,
         J: Fn(f64, &DVector<f64>) -> DMatrix<f64> + Send + Sync + 'static,
     {
+        self.validate_state_against_bounds(t0, &y0)?;
         validate_be_configuration(
             None,
             &values,
@@ -1065,7 +1156,7 @@ impl BE {
             h,
             t_bound,
         );
-        self.reset_initial_state(nr, h, t0, t_bound, y0);
+        self.reset_initial_state(nr, h, t0, t_bound, y0)?;
         self.set_native_ode_callbacks(rhs, jac);
         Ok(())
     }
@@ -1077,8 +1168,12 @@ impl BE {
         t0: f64,
         t_bound: f64,
         y0: DVector<f64>,
-    ) {
+    ) -> Result<(), BeError> {
         let symbolic_assembly_backend = self.newton.symbolic_assembly_backend();
+        let mut newton = newton;
+        newton
+            .try_set_state_bounds(self.state_bounds.clone())
+            .map_err(BeError::Newton)?;
         self.newton = newton;
         self.newton
             .set_symbolic_assembly_backend(symbolic_assembly_backend);
@@ -1096,12 +1191,30 @@ impl BE {
         self.native_rhs = None;
         self.native_jac = None;
         self.stop_conditions.clear();
+        self.clear_events();
         self.neighborhood_check = 1e-6;
         self.statistics = IvpBackendStatistics::default();
         self.last_error = None;
         self.continuation_statistics = BeContinuationStatistics::default();
         self.telemetry_locked = false;
         self.newton.set_telemetry_mode(self.telemetry_mode);
+        Ok(())
+    }
+
+    fn validate_state_against_bounds(
+        &self,
+        time: f64,
+        state: &DVector<f64>,
+    ) -> Result<(), BeError> {
+        if let Some(bounds) = &self.state_bounds {
+            bounds
+                .validate_dimension(state.len())
+                .map_err(BeError::StateBoundsConfiguration)?;
+            if let Some(violation) = bounds.violation(time, state.as_slice()) {
+                return Err(BeError::StateBoundViolation(violation));
+            }
+        }
+        Ok(())
     }
 
     pub fn set_stop_condition(&mut self, stop_condition: HashMap<String, f64>) {
@@ -1148,6 +1261,80 @@ impl BE {
         Ok(())
     }
 
+    /// Prepares scalar event expressions for accepted-step monitoring.
+    ///
+    /// Backward Euler localizes roots by linear interpolation across an
+    /// accepted step. Newton trial states are never inspected. Events are
+    /// available only for symbolic problems; native callback routes do not
+    /// expose declared variable names to validate event expressions safely.
+    pub fn try_set_events(
+        &mut self,
+        definitions: Vec<IvpEventDefinition>,
+        options: IvpEventOptions,
+    ) -> Result<(), BeError> {
+        if definitions.is_empty() {
+            self.clear_events();
+            return Ok(());
+        }
+        if self.newton.eq_system.is_empty() {
+            return Err(BeError::InvalidConfiguration(
+                "symbolic event expressions require a symbolic equation system",
+            ));
+        }
+        if self.newton.values.len() != self.y0.len() {
+            return Err(BeError::InvalidConfiguration(
+                "event state names must match the configured initial state",
+            ));
+        }
+        let parameter_names = self
+            .newton
+            .equation_parameters
+            .as_deref()
+            .unwrap_or_default();
+        let parameter_values = self
+            .newton
+            .equation_parameter_values
+            .as_ref()
+            .map(DVector::as_slice)
+            .unwrap_or_default();
+        let prepared = PreparedIvpEvents::prepare(
+            definitions,
+            &self.newton.arg,
+            &self.newton.values,
+            parameter_names,
+        )
+        .map_err(BeError::EventConfiguration)?;
+        let monitor = IvpEventMonitor::new(prepared, options, parameter_values, self.y0.len())
+            .map_err(BeError::EventEvaluation)?;
+        self.event_previous_state = vec![0.0; self.y0.len()];
+        self.event_monitor = Some(monitor);
+        Ok(())
+    }
+
+    /// Clears event monitoring without changing the configured IVP.
+    pub fn clear_events(&mut self) {
+        self.event_monitor = None;
+        self.event_previous_state.clear();
+    }
+
+    /// Returns event occurrences recorded during the most recent attempt.
+    pub fn event_occurrences(&self) -> &[IvpEventOccurrence] {
+        self.event_monitor
+            .as_ref()
+            .map(IvpEventMonitor::occurrences)
+            .unwrap_or_default()
+    }
+
+    pub fn events_configured(&self) -> bool {
+        self.event_monitor.is_some()
+    }
+
+    pub(crate) fn reset_event_attempt(&mut self) {
+        if let Some(monitor) = &mut self.event_monitor {
+            monitor.reset_attempt();
+        }
+    }
+
     /// Fallibly declare the ordered symbolic parameter-name schema.
     pub fn try_set_equation_parameters(&mut self, params: Option<&[&str]>) -> Result<(), BeError> {
         if self.newton.eq_system.is_empty() {
@@ -1174,6 +1361,17 @@ impl BE {
             ));
         }
         self.newton.set_parameter_values(values)?;
+        if let Some(monitor) = &mut self.event_monitor {
+            let values = self
+                .newton
+                .equation_parameter_values
+                .as_ref()
+                .map(DVector::as_slice)
+                .unwrap_or_default();
+            monitor
+                .set_parameters(values)
+                .map_err(BeError::EventEvaluation)?;
+        }
         Ok(())
     }
 
@@ -1218,6 +1416,46 @@ impl BE {
         self.stop_conditions
             .iter()
             .any(|(index, target)| (y[*index] - target).abs() <= self.neighborhood_check)
+    }
+
+    fn cancellation_error(
+        &self,
+        completed_steps: usize,
+        elapsed: Option<std::time::Duration>,
+    ) -> BeError {
+        BeError::Cancelled {
+            snapshot: Box::new(BeCancelledSnapshot {
+                current_time: self.t,
+                current_state: self.y.as_slice().to_vec(),
+                completed_steps,
+                callback_statistics: self
+                    .telemetry_mode
+                    .collects_counters()
+                    .then(|| self.get_statistics()),
+                detailed_statistics: self
+                    .telemetry_mode
+                    .collects_counters()
+                    .then(|| self.detailed_statistics()),
+                callback_timings: self
+                    .telemetry_mode
+                    .collects_timings()
+                    .then(|| self.get_statistics()),
+                detailed_timings: self
+                    .telemetry_mode
+                    .collects_timings()
+                    .then(|| self.detailed_statistics()),
+                elapsed,
+            }),
+        }
+    }
+
+    fn initialize_event_monitor(&mut self) -> Result<(), BeError> {
+        if let Some(monitor) = &mut self.event_monitor {
+            monitor
+                .initialize(self.t, self.y.as_slice())
+                .map_err(BeError::EventEvaluation)?;
+        }
+        Ok(())
     }
     /// Validates the current problem configuration without panicking.
     pub fn try_check(&self) -> Result<(), BeError> {
@@ -1362,6 +1600,8 @@ impl BE {
     }
 
     /// Runs a prepared integration with opt-in cancellation between accepted steps.
+    /// Cancellation is polled after an accepted step and before event scanning,
+    /// matching Radau's safe-checkpoint priority.
     pub fn try_main_loop_with_cancellation_token(
         &mut self,
         cancellation: CancellationToken,
@@ -1375,12 +1615,17 @@ impl BE {
     ) -> Result<(), BeError> {
         self.last_error = None;
         self.install_native_callbacks();
+        if let Err(error) = self.initialize_event_monitor() {
+            self.status = BeStatus::Failed;
+            self.message = Some(error.to_string());
+            return Err(error);
+        }
         self.run_main_loop(cancellation);
         let result = if let Some(error) = self.last_error.take() {
             Err(error)
         } else if matches!(
             self.status,
-            BeStatus::Finished | BeStatus::StoppedByCondition
+            BeStatus::Finished | BeStatus::StoppedByCondition | BeStatus::StoppedByEvent
         ) {
             Ok(())
         } else {
@@ -1464,7 +1709,12 @@ impl BE {
                 integr_status = Some(-1);
                 break;
             }
+            let step_start_time = self.t;
+            if self.event_monitor.is_some() {
+                self.event_previous_state.copy_from_slice(self.y.as_slice());
+            }
             let result = self.try_step_inner::<COUNTERS>();
+            let accepted_step = result.is_ok();
             if let Err(error) = result {
                 self.message = Some(error.to_string());
                 self.status = BeStatus::Failed;
@@ -1477,6 +1727,64 @@ impl BE {
             //   info("\n iteration: {}", i);
             //if i == 100 {panic!()}
             step_count += 1;
+            if accepted_step && cancellation.is_some_and(CancellationToken::is_cancelled) {
+                let elapsed = if TIMINGS {
+                    start.map(|started| started.elapsed())
+                } else {
+                    None
+                };
+                let error = self.cancellation_error(step_count, elapsed);
+                self.status = BeStatus::Cancelled;
+                self.message = Some(error.to_string());
+                self.last_error = Some(error);
+                if t.last().is_none_or(|last| self.t > *last) {
+                    t.push(self.t);
+                    state_samples.extend(self.y.iter().copied());
+                }
+                integr_status = Some(-1);
+                break;
+            }
+            let mut terminal_event = false;
+            if accepted_step {
+                if let Some(monitor) = &mut self.event_monitor {
+                    let endpoint_time = self.t;
+                    let endpoint_state = self.y.as_slice();
+                    let start_state = &self.event_previous_state;
+                    match monitor.scan_accepted_segment(
+                        endpoint_time,
+                        endpoint_state,
+                        |time, output| {
+                            let fraction =
+                                (time - step_start_time) / (endpoint_time - step_start_time);
+                            for ((value, &left), &right) in
+                                output.iter_mut().zip(start_state).zip(endpoint_state)
+                            {
+                                *value = left + fraction * (right - left);
+                            }
+                            Ok::<(), std::convert::Infallible>(())
+                        },
+                    ) {
+                        Ok(true) => {
+                            if let Some(occurrence) = monitor.terminal_occurrence() {
+                                self.t = occurrence.time;
+                                self.y.copy_from_slice(&occurrence.state);
+                                self.status = BeStatus::StoppedByEvent;
+                                terminal_event = true;
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            let error = BeError::EventScan(error);
+                            self.message = Some(error.to_string());
+                            self.status = BeStatus::Failed;
+                            self.last_error = Some(error);
+                        }
+                    }
+                }
+            }
+            if terminal_event {
+                integr_status = Some(0);
+            }
             if self.status == BeStatus::Finished {
                 integr_status = Some(0)
             } else if self.status == BeStatus::Failed {
@@ -1484,7 +1792,7 @@ impl BE {
                 break;
             }
             // Check stop condition before storing solution
-            if self.check_stop_condition(&self.y) {
+            if !terminal_event && self.check_stop_condition(&self.y) {
                 self.status = BeStatus::StoppedByCondition;
                 integr_status = Some(0);
             }
@@ -1636,6 +1944,7 @@ impl BE {
         t_bound: f64,
     ) -> Result<(), BeError> {
         let _logging_scope = SolverLogGuard::enter(self.logging_level);
+        self.validate_state_against_bounds(t0, &y0)?;
         let equation_dimension =
             (!self.newton.eq_system.is_empty()).then_some(self.newton.eq_system.len());
         validate_be_configuration(
@@ -1778,8 +2087,16 @@ impl BE {
         let _logging_scope = SolverLogGuard::enter(self.logging_level);
         self.telemetry_locked = true;
         if self.t_bound == self.t {
+            if let Some(monitor) = &mut self.event_monitor {
+                monitor.reset_attempt();
+            }
             self.status = BeStatus::Finished;
             return Ok(());
+        }
+        if let Err(error) = self.initialize_event_monitor() {
+            self.status = BeStatus::Failed;
+            self.message = Some(error.to_string());
+            return Err(error);
         }
         if self.check_stop_condition(&self.y) {
             self.status = BeStatus::StoppedByCondition;
@@ -1869,7 +2186,10 @@ impl BE {
         if let Some(error) = self.last_error.take() {
             return Err(error);
         }
-        if self.status != BeStatus::Finished && self.status != BeStatus::StoppedByCondition {
+        if self.status != BeStatus::Finished
+            && self.status != BeStatus::StoppedByCondition
+            && self.status != BeStatus::StoppedByEvent
+        {
             return Err(BeError::InvalidConfiguration(
                 "solver stopped without a successful terminal status",
             ));
@@ -1917,6 +2237,59 @@ impl BE {
     /// time vector or state matrix. `states` is shaped `(samples, variables)`.
     pub fn trajectory(&self) -> (&DVector<f64>, &DMatrix<f64>) {
         (&self.t_result, &self.y_result)
+    }
+
+    /// Resample the retained accepted trajectory on a validated output grid.
+    ///
+    /// This is explicit post-solve piecewise-linear interpolation. It does not
+    /// rerun the integration or evaluate callbacks. If the solve stopped early,
+    /// only requested times reached by the solve are returned.
+    pub fn sample_on_grid(
+        &self,
+        grid: &SampleGrid,
+    ) -> Result<(DVector<f64>, DMatrix<f64>), BeError> {
+        let (grid_start, grid_end) = grid.interval();
+        if grid_start != self.t0 || grid_end != self.t_bound {
+            return Err(BeError::InvalidConfiguration(
+                "sample grid interval must match the Backward Euler solve interval",
+            ));
+        }
+        let Some(&reached_end) = self.t_result.as_slice().last() else {
+            return Err(BeError::InvalidConfiguration(
+                "Backward Euler has no retained trajectory to sample",
+            ));
+        };
+        let forward = self.t_bound > self.t0;
+        let reached = grid
+            .times()
+            .iter()
+            .copied()
+            .take_while(|time| {
+                if forward {
+                    *time <= reached_end
+                } else {
+                    *time >= reached_end
+                }
+            })
+            .collect::<Vec<_>>();
+        if reached.is_empty() {
+            return Ok((DVector::zeros(0), DMatrix::zeros(0, self.y_result.ncols())));
+        }
+        let reached_grid = SampleGrid::explicit(reached, self.t0, self.t_bound)
+            .map_err(|_| BeError::InvalidConfiguration("invalid reached sample grid"))?;
+        let times = self.t_result.as_slice();
+        let values =
+            linear_resample(times, &self.y_result, &reached_grid).map_err(BeError::Sampling)?;
+        Ok((DVector::from_column_slice(reached_grid.times()), values))
+    }
+
+    /// Moves the retained trajectory out at an explicit publication boundary.
+    /// A later restart recreates the native result buffers.
+    pub(crate) fn take_trajectory(&mut self) -> (DVector<f64>, DMatrix<f64>) {
+        (
+            std::mem::take(&mut self.t_result),
+            std::mem::take(&mut self.y_result),
+        )
     }
 
     /// Returns the typed lifecycle state.

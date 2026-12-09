@@ -14,11 +14,11 @@ use crate::errors::{
 };
 use crate::expr::PyExpr;
 use crate::numpy_support;
-use rustedscithe_core::symbolic::symbolic_engine::Expr;
 use rustedscithe_core::numerical::ODE_api2::{
     NonStiffMethod, SolverType, UniversalIvpStatistics, UniversalODESolver,
 };
 use rustedscithe_core::symbolic::ivp_telemetry::{IvpTelemetry, IvpTelemetryMode, IvpWarmStage};
+use rustedscithe_core::symbolic::symbolic_engine::Expr;
 
 #[pyclass(name = "UniversalNonStiffSolution", module = "rustedscithe")]
 /// Detached trajectory produced by one of the ODE_api2 nonstiff methods.

@@ -756,9 +756,39 @@ y0: 1.0
     assert result.times()[-1] == pytest.approx(0.1)
     assert result.states()[-1][0] == pytest.approx(math.exp(-0.1), rel=2e-3)
     assert result.status_code in {"finished", "unknown"}
+    assert result.event_occurrences is None
     assert result.diagnostics()["solver"] == "ivp_task"
     assert result.diagnostics()["sample_count"] == str(len(result.times()))
     assert not result.has_continuation
+
+
+def test_json_ivp_task_returns_localized_event_occurrences():
+    document = TaskDocument.from_json(
+        json.dumps(
+            {
+                "format_version": 1,
+                "task": {"solver": "IVP", "method": "Radau5"},
+                "equations": {"arg": "t", "unknowns": ["a", "b"], "rhs": ["-5*a", "5*a"]},
+                "initial_conditions": {"t0": 0.0, "t_end": 1.0, "y0": [1.0, 0.0]},
+                "solver_options": {
+                    "event_id": "converted",
+                    "event_expression": "b-0.5",
+                    "event_direction": "rising",
+                    "event_terminal": True,
+                    "event_time_tolerance": 1e-9,
+                },
+            }
+        )
+    )
+    result = document.run()
+    assert result.status_code == "stopped_by_event"
+    occurrences = result.event_occurrences
+    assert occurrences is not None
+    assert len(occurrences) == 1
+    assert occurrences[0].id == "converted"
+    assert occurrences[0].terminal
+    assert occurrences[0].time == pytest.approx(math.log(2.0) / 5.0, abs=1e-7)
+    assert occurrences[0].state == pytest.approx([0.5, 0.5], abs=1e-7)
 
 
 def test_task_document_run_keeps_ivp_and_bvp_routes_explicit():
@@ -2555,6 +2585,38 @@ def test_bdf_symbolic_dense_lambdify_vertical_slice_returns_detached_solution():
     assert restarted.states()[-1][0] == pytest.approx(math.exp(-0.5), rel=2e-3)
 
 
+def test_bdf_native_sampling_is_opt_in_and_available_for_symbolic_and_callback_routes():
+    y = Expr.variable("y")
+    symbolic = BdfSolver(
+        [-y], ["y"], "t", [1.0], 0.0, 0.5, 0.1,
+        rtol=1e-9, atol=1e-11, sample_count=51,
+    ).solve()
+    sample_times = symbolic.sampled_times()
+    sample_states = symbolic.sampled_states()
+    assert sample_times is not None
+    assert sample_states is not None
+    assert len(sample_times) == 51
+    assert len(symbolic.times()) != len(sample_times)
+    assert sample_times[0] == 0.0
+    assert sample_times[-1] == pytest.approx(0.5)
+    for time, (state,) in zip(sample_times, sample_states):
+        assert state == pytest.approx(math.exp(-time), rel=2e-8, abs=1e-10)
+
+    callback = BdfCallbackSolver(
+        1, 0.0, 0.5, 0.1, [1.0],
+        lambda _time, state: [-state[0]],
+        sample_times=[0.0, 0.2, 0.5],
+    ).solve()
+    assert callback.sampled_times() == [0.0, 0.2, 0.5]
+    assert callback.sampled_states()[-1][0] == pytest.approx(math.exp(-0.5), rel=2e-5)
+
+    with pytest.raises(InvalidConfigurationError, match="mutually exclusive"):
+        BdfSolver(
+            [-y], ["y"], "t", [1.0], 0.0, 0.5, 0.1,
+            sample_count=5, sample_times=[0.0, 0.5],
+        )
+
+
 def test_bdf_exposes_native_step_controls_and_validates_them():
     y = Expr.variable("y")
     solver = BdfSolver(
@@ -2628,6 +2690,52 @@ def test_radau_exposes_native_step_budgets_and_validates_them():
             [-y], ["y"], "t", 0.0, 0.2, 0.1,
             max_steps=0,
         )
+
+
+def test_radau_standalone_sampled_output_accepts_uniform_and_explicit_grids():
+    y = Expr.variable("y")
+    uniform = RadauSolver(
+        [-y], ["y"], "t", 0.0, 0.2, 0.1,
+        output="sampled", sample_count=5,
+    )
+    uniform_solution = uniform.solve([1.0])
+    times, values = uniform_solution.trajectory_arrays()
+    assert times.tolist() == pytest.approx([0.0, 0.05, 0.1, 0.15, 0.2])
+    assert values.shape == (5, 1)
+    assert values[-1, 0] == pytest.approx(uniform_solution.final_state[0])
+
+    explicit = RadauSolver(
+        [-y], ["y"], "t", 0.0, 0.2, 0.1,
+        output="sampled", sample_times=[0.0, 0.07, 0.2],
+    )
+    explicit_times, explicit_values = explicit.solve([1.0]).trajectory_arrays()
+    assert explicit_times.tolist() == pytest.approx([0.0, 0.07, 0.2])
+    assert explicit_values.shape == (3, 1)
+
+    with pytest.raises(InvalidConfigurationError, match="mutually exclusive"):
+        RadauSolver(
+            [-y], ["y"], "t", 0.0, 0.2, 0.1,
+            output="sampled", sample_count=5, sample_times=[0.0, 0.2],
+        )
+
+
+def test_backward_euler_solution_resamples_uniform_and_explicit_times():
+    y = Expr.variable("y")
+    solver = BackwardEulerSolver([-y], ["y"], "t", [1.0], 0.0, 0.2, h=0.1)
+    solution = solver.solve()
+    before = solution.telemetry_counters()
+
+    times, states = solution.resample_uniform(5)
+    np.testing.assert_allclose(times, [0.0, 0.05, 0.1, 0.15, 0.2])
+    assert states.shape == (5, 1)
+    assert states[0, 0] == pytest.approx(1.0)
+    assert solution.telemetry_counters() == before
+
+    times, states = solution.resample_at([0.0, 0.075, 0.2])
+    np.testing.assert_allclose(times, [0.0, 0.075, 0.2])
+    assert states.shape == (3, 1)
+    with pytest.raises(InvalidConfigurationError, match="TimeOutsideInterval"):
+        solution.resample_at([-0.1, 0.2])
 
 
 def test_radau_callback_solver_supports_analytic_and_fd_jacobians():
@@ -3693,6 +3801,64 @@ def test_bdf_and_radau_expose_native_execution_policies(policy):
     radau_solution = radau.solve([1.0])
     assert radau_solution.final_time == pytest.approx(0.1)
     assert radau.provenance()["execution_policy"] == policy
+
+
+def test_lsode2_state_bounds_reject_initial_and_trial_states():
+    y = Expr.variable("lsode_bounds_y")
+    solver = Lsode2Solver(
+        [0.0 * y + 1.0], ["lsode_bounds_y"], "t", [0.0], 0.0, 0.1, 0.02,
+        options=SolverOptions(execution="lambdify", matrix_layout="sparse"),
+    )
+    solver.set_state_bounds([0.0], [1e-5])
+    with pytest.raises(SolverError) as raised:
+        solver.solve()
+    assert raised.value.native_kind == "StateBoundViolation"
+    with pytest.raises(InvalidConfigurationError) as raised:
+        solver.set_state_bounds([0.0], [1.0])
+    assert raised.value.native_kind == "StateBoundsMustBeSetBeforePreparation"
+
+    invalid_initial = Lsode2Solver(
+        [-y], ["lsode_bounds_y"], "t", [1.0], 0.0, 0.1, 0.02,
+        options=SolverOptions(execution="lambdify"),
+    )
+    with pytest.raises(SolverError) as raised:
+        invalid_initial.set_state_bounds([0.0], [0.5])
+    assert raised.value.native_kind == "StateBoundViolation"
+
+
+def test_lsode2_native_sampled_output_is_separate_from_accepted_trajectory():
+    y = Expr.variable("lsode_sample_y")
+    solver = Lsode2Solver(
+        [-y], ["lsode_sample_y"], "t", [1.0], 0.0, 1.0, 0.02,
+        rtol=1e-8,
+        atol=1e-10,
+        options=SolverOptions(execution="lambdify", telemetry="counters"),
+        sample_count=41,
+    )
+    solution = solver.solve()
+    sampled_times = solution.sampled_times()
+    sampled_states = solution.sampled_states()
+    assert sampled_times is not None and len(sampled_times) == 41
+    assert sampled_states is not None and len(sampled_states) == 41
+    assert len(solution.times()) != 0
+    for time, state in zip(sampled_times, sampled_states):
+        assert state[0] == pytest.approx(math.exp(-time), rel=2e-6, abs=1e-10)
+
+
+def test_stiff_api_lsode2_request_forwards_native_sample_grid():
+    from rustedscithe import StiffSolverRequest
+
+    y = Expr.variable("stiff_sample_y")
+    request = StiffSolverRequest.lsode2(
+        [-y], ["stiff_sample_y"], "t", [1.0], 0.0, 1.0, 0.02,
+        rtol=1e-8, atol=1e-10, sample_count=31,
+    )
+    solution = request.prepare().solve()
+    assert isinstance(solution, Lsode2Solution)
+    assert solution.sampled_times() is not None
+    assert len(solution.sampled_times()) == 31
+    assert len(solution.sampled_states()) == 31
+    assert solution.sampled_states()[-1][0] == pytest.approx(math.exp(-1.0), rel=2e-6)
 
 
 def test_lsode2_dense_lambdify_lifecycle_and_restart():
@@ -6374,7 +6540,7 @@ def test_task_and_remaining_ivp_api_docstrings_cover_inspection_surfaces():
 
     documented_properties = (
         (BvpTaskResult, ("solver", "frontend", "execution", "matrix_layout", "status", "status_code")),
-        (IvpTaskResult, ("status", "status_code", "has_continuation")),
+        (IvpTaskResult, ("status", "status_code", "event_occurrences", "has_continuation")),
     )
     for exposed_type, property_names in documented_properties:
         for property_name in property_names:
@@ -6921,6 +7087,38 @@ def test_stiff_api_bdf_native_request_prepares_and_dispatches_without_wrapper_co
         request.prepare()
 
 
+def test_stiff_api_prepare_accepts_component_state_bounds():
+    from rustedscithe import InvalidConfigurationError, StiffSolverRequest
+
+    request = StiffSolverRequest.bdf(
+        [Expr.parse("-y")], ["y"], "t", [1.0], 0.0, 0.1, 0.02
+    )
+    prepared = request.prepare(lower_bounds=[0.0], upper_bounds=[1.0])
+    result = prepared.solve()
+    assert result.states()[-1][0] == pytest.approx(math.exp(-0.1), rel=2e-3)
+    with pytest.raises(InvalidConfigurationError, match="outside"):
+        prepared.solve_with_initial_state([1.1])
+
+    no_op_bounds = StiffSolverRequest.bdf(
+        [Expr.parse("-y")], ["y"], "t", [1.0], 0.0, 0.1, 0.02
+    ).prepare(lower_bounds=[None], upper_bounds=[None])
+    no_op_result = no_op_bounds.solve()
+    assert no_op_result.states()[-1][0] == pytest.approx(result.states()[-1][0], rel=1e-12)
+
+    malformed = StiffSolverRequest.bdf(
+        [Expr.parse("-y")], ["y"], "t", [1.0], 0.0, 0.1, 0.02
+    )
+    with pytest.raises(InvalidConfigurationError, match="same.*dimension"):
+        malformed.prepare(lower_bounds=[0.0], upper_bounds=[0.0, 1.0])
+    assert malformed.prepare().solver == "bdf"
+
+    out_of_bounds = StiffSolverRequest.bdf(
+        [Expr.parse("-y")], ["y"], "t", [1.0], 0.0, 0.1, 0.02
+    )
+    with pytest.raises(InvalidConfigurationError, match="outside"):
+        out_of_bounds.prepare(lower_bounds=[1.5], upper_bounds=[2.0])
+
+
 def test_stiff_api_symbolic_substitutions_expand_before_prepare_and_keep_parameters():
     from rustedscithe import StiffSolverRequest
 
@@ -7176,6 +7374,388 @@ def test_stiff_api_backward_euler_preserves_fixed_step_and_parameter_binding():
         )
 
 
+def test_stiff_segment_session_keeps_committed_output_after_failed_candidate():
+    from rustedscithe import CancellationToken, StiffSolverRequest
+
+    request = StiffSolverRequest.bdf(
+        [Expr.parse("rate")],
+        ["y"],
+        "t",
+        [0.0],
+        0.0,
+        0.2,
+        0.02,
+        parameters=["rate"],
+        parameter_values=[1.0],
+    )
+    session = request.prepare_segment_session(
+        0.0,
+        [0.0],
+        [1.0],
+        lower_bounds=[0.0],
+        upper_bounds=[None],
+    )
+    assert session.solver == "bdf"
+
+    token = CancellationToken()
+    token.cancel()
+    pre_cancelled = session.try_advance(0.1, [1.0], cancellation=token)
+    assert pre_cancelled["completed"] is False
+    assert pre_cancelled["cancellation"] == "cancelled_before_start"
+    assert session.last_committed_arrays() is None
+    assert session.committed_parameter_values == [1.0]
+
+    first = session.try_advance(0.1, [1.0])
+    assert first["completed"] is True
+    assert first["termination"] == "time_bound_reached"
+    assert first["result"]["final_time"] == pytest.approx(0.1)
+    committed_time, committed_values = session.last_committed_arrays()
+    committed_time = committed_time.copy()
+    committed_values = committed_values.copy()
+
+    failed = session.try_advance(0.2, [-1.0, 2.0])
+    assert failed["completed"] is False
+    assert failed["error"] is not None
+    if failed["partial_trajectory"] is not None:
+        assert failed["partial_trajectory"]["diagnostic_only"] is True
+        assert failed["partial_trajectory"]["solve_id"] == failed["solve_id"]
+    after_failure_time, after_failure_values = session.last_committed_arrays()
+    np.testing.assert_array_equal(after_failure_time, committed_time)
+    np.testing.assert_array_equal(after_failure_values, committed_values)
+    assert session.committed_parameter_values == [1.0]
+
+    retry = session.retry_committed(0.2)
+    assert retry["completed"] is True
+    assert retry["termination"] == "time_bound_reached"
+    assert retry["solve_id"] != failed["solve_id"]
+    assert session.committed_parameter_values == [1.0]
+    final_time, final_values = session.last_committed_arrays()
+    assert final_time[-1] == pytest.approx(0.2)
+    assert final_values[-1, 0] == pytest.approx(0.2, abs=1e-8)
+
+
+def test_stiff_api_localized_events_are_exposed_only_on_native_supported_routes():
+    from rustedscithe import (
+        IvpEvent,
+        IvpEventOptions,
+        StiffPreset,
+        StiffSolverRequest,
+        UnsupportedOptionError,
+    )
+
+    options = IvpEventOptions(time_tolerance=1e-10, max_occurrences=4)
+    event = IvpEvent("threshold", Expr.parse("y - 0.4"), "rising", terminal=True)
+    request = StiffSolverRequest.backward_euler(
+        [Expr.parse("1")], ["y"], "t", [0.0], 0.0, 1.0, h=0.25
+    )
+    prepared = request.prepare(StiffPreset.solve_1d())
+    assert prepared.event_capability == "supported"
+    prepared.try_set_events([event], options)
+    assert prepared.event_occurrences == []
+    result = prepared.solve()
+    assert result.status == "stopped_by_event"
+    occurrences = prepared.event_occurrences
+    assert occurrences is not None
+    assert len(occurrences) == 1
+    assert occurrences[0].id == "threshold"
+    assert occurrences[0].time == pytest.approx(0.4, abs=1e-10)
+    assert occurrences[0].state == pytest.approx([0.4], abs=1e-10)
+    assert occurrences[0].terminal
+    attempt_report = prepared.solve_with_report()
+    assert attempt_report["completed"] is True
+    assert attempt_report["termination"] == "terminal_event"
+    assert len(attempt_report["event_occurrences"]) == 1
+    assert attempt_report["event_occurrences"][0].id == "threshold"
+
+    radau = StiffSolverRequest.radau(
+        [Expr.parse("1")], ["y"], "t", [0.0], 0.0, 1.0, 0.5,
+        output="dense",
+    ).prepare(StiffPreset.solve_1d())
+    radau.try_set_events([event], options)
+    radau_result = radau.solve()
+    assert radau_result.final_time == pytest.approx(0.4, abs=1e-9)
+    radau_occurrences = radau.event_occurrences
+    assert radau_occurrences is not None
+    assert len(radau_occurrences) == 1
+    assert radau_occurrences[0].time == pytest.approx(0.4, abs=1e-9)
+
+    lsode2 = StiffSolverRequest.lsode2(
+        [Expr.parse("-y")], ["y"], "t", [1.0], 0.0, 2.0, 0.2,
+        options=SolverOptions(telemetry="counters"),
+    ).prepare()
+    assert lsode2.event_capability == "supported"
+    lsode2.try_set_events(
+        [IvpEvent("threshold", Expr.parse("y - 0.4"), "falling", terminal=True)],
+        options,
+    )
+    lsode_result = lsode2.solve()
+    expected_event_time = math.log(2.5)
+    assert lsode_result.status == "finished_native_terminal_event"
+    assert lsode_result.final_time == pytest.approx(expected_event_time, abs=2e-6)
+    assert lsode_result.final_state == pytest.approx([0.4], abs=2e-8)
+    assert lsode2.event_occurrences[0].time == pytest.approx(expected_event_time, abs=2e-6)
+    with pytest.raises(InvalidConfigurationError):
+        lsode2.continue_lsode2_with_parameters([], 3.0)
+
+    bridge_lsode2 = StiffSolverRequest.lsode2(
+        [Expr.parse("-y")], ["y"], "t", [1.0], 0.0, 0.2, 0.05,
+        native_execution="bridge",
+    ).prepare()
+    assert bridge_lsode2.event_capability == "unsupported"
+    with pytest.raises(UnsupportedOptionError):
+        bridge_lsode2.try_set_events(
+            [IvpEvent("threshold", Expr.parse("y - 0.4"), "falling", terminal=True)],
+            options,
+        )
+
+    from rustedscithe import Lsode2Solver
+
+    direct_lsode2 = Lsode2Solver(
+        [Expr.parse("-y")], ["y"], "t", [1.0], 0.0, 2.0, 0.2,
+        options=SolverOptions(telemetry="counters"),
+    )
+    assert direct_lsode2.event_capability == "supported"
+    direct_lsode2.try_set_events(
+        [IvpEvent("threshold", Expr.parse("y - 0.4"), "falling", terminal=True)],
+        options,
+    )
+    direct_result = direct_lsode2.solve()
+    assert direct_result.final_time == pytest.approx(expected_event_time, abs=2e-6)
+    assert direct_lsode2.event_occurrences[0].state == pytest.approx([0.4], abs=2e-8)
+
+    bdf = StiffSolverRequest.bdf(
+        [Expr.parse("-y")], ["y"], "t", [1.0], 0.0, 2.0, 0.05,
+        rtol=1e-9, atol=1e-12,
+    ).prepare(StiffPreset.solve_1d())
+    assert bdf.event_capability == "supported"
+    bdf_event = IvpEvent("half_level", Expr.parse("y - 0.5"), "falling", terminal=True)
+    bdf.try_set_events([bdf_event], options)
+    bdf_report = bdf.solve_with_report()
+    assert bdf_report["completed"] is True
+    assert bdf_report["telemetry_scope"] == "attempt"
+    assert len(bdf_report["event_occurrences"]) == 1
+    assert bdf_report["event_occurrences"][0].id == "half_level"
+    bdf_result = bdf_report["result"]
+    assert bdf_result.status == "stopped_by_event"
+    assert bdf_result.times()[-1] == pytest.approx(math.log(2.0), abs=2e-7)
+    assert bdf_result.states()[-1] == pytest.approx([0.5], abs=2e-8)
+    assert bdf.event_occurrences[0].time == pytest.approx(math.log(2.0), abs=2e-7)
+    with pytest.raises(InvalidConfigurationError) as bdf_event_error:
+        bdf.try_set_events(
+            [IvpEvent("invalid", Expr.parse("missing_state"), "either")], options
+        )
+    assert bdf_event_error.value.native_kind == "EventConfiguration"
+
+    with pytest.raises(InvalidConfigurationError, match="direction"):
+        IvpEvent("invalid", Expr.parse("y"), "upward")
+
+
+def test_stiff_api_python_reuses_prepared_bdf_for_event_parameter_segment():
+    from rustedscithe import IvpEvent, IvpEventOptions, StiffSolverRequest
+
+    prepared = StiffSolverRequest.bdf(
+        [Expr.parse("rate")],
+        ["y"],
+        "t",
+        [0.0],
+        0.0,
+        1.2,
+        0.1,
+        parameters=["rate", "threshold"],
+        parameter_values=[1.0, 0.4],
+    ).prepare()
+    prepared.try_set_events(
+        [IvpEvent("threshold", Expr.parse("y-threshold"), "rising", terminal=True)],
+        IvpEventOptions(time_tolerance=1e-9, max_occurrences=4),
+    )
+
+    first = prepared.solve_with_report()
+    assert first["completed"] is True
+    assert first["event_occurrences"][0].time == pytest.approx(0.4, abs=2e-7)
+    first_event = first["event_occurrences"][0]
+    assert first["solve_id"] > 0
+
+    second_solution = prepared.solve_with_parameter_values_in_interval(
+        first_event.time,
+        first_event.state,
+        1.2,
+        [0.5, 0.7],
+    )
+    assert second_solution.status == "stopped_by_event"
+    assert prepared.event_occurrences[0].time == pytest.approx(1.0, abs=2e-7)
+    assert prepared.event_occurrences[0].state == pytest.approx([0.7], abs=2e-7)
+
+
+def test_stiff_api_bdf_request_forwards_native_sampled_output():
+    from rustedscithe import StiffSolverRequest
+
+    prepared = StiffSolverRequest.bdf(
+        [Expr.parse("-y")], ["y"], "t", [1.0], 0.0, 0.5, 0.1,
+        rtol=1e-9, atol=1e-11, sample_count=31,
+    ).prepare()
+    result = prepared.solve()
+    assert result.sampled_times()[0] == 0.0
+    assert result.sampled_times()[-1] == pytest.approx(0.5)
+    assert result.sampled_states()[-1][0] == pytest.approx(math.exp(-0.5), rel=2e-8)
+
+
+def test_stiff_api_solve_with_report_keeps_failure_diagnostic_only():
+    from rustedscithe import CancellationToken, SolverOptions, StiffSolverRequest
+
+    successful = StiffSolverRequest.bdf(
+        [Expr.parse("-y")], ["y"], "t", [1.0], 0.0, 0.1, 0.05,
+        options=SolverOptions(telemetry="counters"),
+    ).prepare()
+    success_report = successful.solve_with_report()
+    assert success_report["completed"] is True
+    assert success_report["solve_id"] > 0
+    assert success_report["solver"] == "bdf"
+    assert success_report["cancellation"] == "not_requested"
+    assert success_report["result"] is not None
+    assert success_report["error"] is None
+    assert success_report["telemetry_scope"] == "attempt"
+    assert success_report["telemetry"] is not None
+    assert success_report["telemetry"]["solve_id"] == success_report["solve_id"]
+
+    failing = StiffSolverRequest.bdf(
+        [Expr.parse("-y")], ["y"], "t", [1.0], 0.0, 1.0, 0.01,
+        max_steps=1,
+        options=SolverOptions(telemetry="counters"),
+    ).prepare()
+    failure_report = failing.solve_with_report()
+    assert failure_report["completed"] is False
+    assert failure_report["solve_id"] != success_report["solve_id"]
+    assert failure_report["result"] is None
+    assert failure_report["error"]["category"] == "solve"
+    assert failure_report["error"]["native_kind"] == "MaxStepsExceeded"
+    assert failure_report["telemetry"] is not None
+    assert failure_report["telemetry"]["solve_id"] == failure_report["solve_id"]
+    if failure_report["partial_trajectory"] is not None:
+        diagnostic = failure_report["partial_trajectory"]
+        assert diagnostic["diagnostic_only"] is True
+        assert diagnostic["solve_id"] == failure_report["solve_id"]
+        assert isinstance(diagnostic["time"], np.ndarray)
+        assert isinstance(diagnostic["values"], np.ndarray)
+
+    callback_mode = {"fail": False}
+
+    def switchable_residual(_time, state):
+        if callback_mode["fail"]:
+            raise RuntimeError("reported Python callback failure")
+        return [-state[0]]
+
+    callback_solver = StiffSolverRequest.lsode2(
+        [Expr.constant(0.0)], ["y"], "t", [1.0], 0.0, 0.1, 0.05,
+        options=SolverOptions(telemetry="counters"),
+        residual_callback=switchable_residual,
+        jacobian_callback=lambda _time, _state: [[-1.0]],
+    ).prepare()
+    prior_report = callback_solver.solve_with_report()
+    assert prior_report["completed"] is True
+    callback_mode["fail"] = True
+    callback_report = callback_solver.solve_with_report()
+    assert callback_report["completed"] is False
+    assert callback_report["solve_id"] != prior_report["solve_id"]
+    assert callback_report["result"] is None
+    assert "reported Python callback failure" in callback_report["python_callback_error"]
+    partial = callback_report["partial_trajectory"]
+    if partial is not None:
+        assert partial["diagnostic_only"] is True
+        assert partial["solve_id"] == callback_report["solve_id"]
+        assert partial["time"][-1] < 0.1
+
+
+def test_stiff_api_solve_with_report_can_be_cancelled_from_another_python_thread():
+    import threading
+    import time
+
+    from rustedscithe import CancellationToken, Expr, SolverOptions, StiffSolverRequest
+
+    token = CancellationToken()
+
+    def slow_residual(_time, state):
+        time.sleep(0.002)
+        return [-state[0]]
+
+    prepared = StiffSolverRequest.lsode2(
+        [Expr.constant(0.0)], ["y"], "t", [1.0], 0.0, 100.0, 0.01,
+        options=SolverOptions(telemetry="counters"),
+        residual_callback=slow_residual,
+        jacobian_callback=lambda _time, _state: [[-1.0]],
+    ).prepare()
+    timer = threading.Timer(0.03, token.cancel)
+    timer.start()
+    report = prepared.solve_with_report(cancellation=token)
+    timer.join(timeout=1.0)
+
+    assert token.is_cancelled
+    assert report["completed"] is False
+    assert report["cancellation"] == "observed_by_solver"
+    assert report["error"]["category"] == "cancelled"
+    assert report["partial_trajectory"] is not None
+    assert report["partial_trajectory"]["diagnostic_only"] is True
+
+
+def test_stiff_api_pre_cancel_is_typed_for_all_solver_families():
+    from rustedscithe import CancellationToken, Expr, SolverOptions, StiffSolverRequest
+
+    options = SolverOptions(telemetry="counters")
+    request_builders = [
+        lambda: StiffSolverRequest.bdf(
+            [Expr.parse("-y")], ["y"], "t", [1.0], 0.0, 0.2, 0.05,
+            options=options,
+        ),
+        lambda: StiffSolverRequest.radau(
+            [Expr.parse("-y")], ["y"], "t", [1.0], 0.0, 0.2, 0.05,
+            options=options, output="dense",
+        ),
+        lambda: StiffSolverRequest.backward_euler(
+            [Expr.parse("-y")], ["y"], "t", [1.0], 0.0, 0.2,
+            h=0.05, options=options,
+        ),
+        lambda: StiffSolverRequest.lsode2(
+            [Expr.parse("-y")], ["y"], "t", [1.0], 0.0, 0.2, 0.05,
+            options=options,
+        ),
+    ]
+
+    for build_request in request_builders:
+        token = CancellationToken()
+        token.cancel()
+        attempt = build_request().prepare().solve_with_report(cancellation=token)
+        assert attempt["completed"] is False
+        assert attempt["cancellation"] == "observed_by_solver"
+        assert attempt["error"]["category"] == "cancelled"
+
+
+def test_direct_symbolic_radau_and_backward_euler_expose_event_occurrences():
+    from rustedscithe import (
+        BackwardEulerSolver,
+        IvpEvent,
+        IvpEventOptions,
+        RadauSolver,
+    )
+
+    event = IvpEvent("threshold", Expr.parse("y - 0.4"), "rising", terminal=True)
+    limits = IvpEventOptions(1e-10)
+
+    radau = RadauSolver(
+        [Expr.parse("1")], ["y"], "t", 0.0, 1.0, 0.5, output="dense"
+    )
+    radau.try_set_events([event], limits)
+    radau_solution = radau.solve([0.0])
+    assert radau_solution.final_time == pytest.approx(0.4, abs=1e-9)
+    assert radau_solution.event_occurrences[0].id == "threshold"
+
+    backward_euler = BackwardEulerSolver(
+        [Expr.parse("1")], ["y"], "t", [0.0], 0.0, 1.0, h=0.25
+    )
+    backward_euler.try_set_events([event], limits)
+    be_solution = backward_euler.solve()
+    assert be_solution.status == "stopped_by_event"
+    assert be_solution.event_occurrences[0].time == pytest.approx(0.4, abs=1e-10)
+
+
 def test_stiff_api_radau_preserves_initial_state_output_and_native_telemetry():
     from rustedscithe import RadauSolution, StiffPreset, StiffSolverRequest
 
@@ -7366,10 +7946,26 @@ def test_stiff_api_radau_forwards_sampled_output_policy():
     assert solution.sample(0.1)[0] == pytest.approx(math.exp(-0.1), rel=3e-3)
     assert solution.sample(0.2)[0] == pytest.approx(math.exp(-0.2), rel=3e-3)
 
-    with pytest.raises(InvalidConfigurationError, match="sample_times are required"):
+    uniform = StiffSolverRequest.radau(
+        [Expr.parse("-y")], ["y"], "t", [1.0], 0.0, 0.2, 0.1,
+        output="sampled", sample_count=5,
+    ).prepare(StiffPreset.solve_1d()).solve()
+    uniform_times, uniform_states = uniform.trajectory_arrays()
+    assert uniform_times.shape == (5,)
+    assert uniform_states.shape == (5, 1)
+    assert uniform_times[0] == pytest.approx(0.0)
+    assert uniform_times[-1] == pytest.approx(0.2)
+    assert uniform_states[-1, 0] == pytest.approx(math.exp(-0.2), rel=3e-3)
+
+    with pytest.raises(InvalidConfigurationError, match="requires sample_times or sample_count"):
         StiffSolverRequest.radau(
             [Expr.parse("-y")], ["y"], "t", [1.0], 0.0, 0.1, 0.05,
             output="sampled",
+        )
+    with pytest.raises(InvalidConfigurationError, match="mutually exclusive"):
+        StiffSolverRequest.radau(
+            [Expr.parse("-y")], ["y"], "t", [1.0], 0.0, 0.1, 0.05,
+            output="sampled", sample_count=5, sample_times=[0.0, 0.1],
         )
 
 

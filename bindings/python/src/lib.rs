@@ -13,11 +13,13 @@ mod block_tridiagonal;
 pub(crate) mod bvp;
 mod bvp_api;
 mod bvp_damp;
+mod cancellation;
 mod contract;
 mod data_processing;
 mod errors;
 mod expr;
 mod gavin;
+mod ivp_events;
 mod lambdify;
 mod lsode2;
 mod nonlinear;
@@ -54,6 +56,7 @@ use crate::bvp_damp::{
     BvpDampFrozenSolver, BvpDampNaiveSolver, BvpDampParameterLoopPoint, BvpDampParameterLoopReport,
     BvpDampSolution, BvpDampSolver,
 };
+use crate::cancellation::PyCancellationToken;
 use crate::contract::{
     ExecutionPolicy, ExecutionRoute, MatrixLayout, SolverCapabilities, SolverOptions,
     SymbolicFrontend, TelemetryMode, capabilities,
@@ -66,6 +69,7 @@ use crate::errors::{
 };
 use crate::expr::{PyExpr, constant, indexed_symbols, parse_expr, symbol, symbols};
 use crate::gavin::{GavinFittingSolution, GavinFittingSolver};
+use crate::ivp_events::{PyIvpEvent, PyIvpEventOccurrence, PyIvpEventOptions};
 use crate::lambdify::LambdifiedExpr;
 use crate::lsode2::{Lsode2PythonSolver, Lsode2Solution};
 use crate::nonlinear::{FittingSolution, FittingSolver, NonlinearSolution, NonlinearSolver};
@@ -74,7 +78,8 @@ use crate::parameter_loop::PyIvpParameterLoopPoint;
 use crate::radau::{RadauCallbackSolver, RadauSolution, RadauSolver};
 use crate::shooting_bvp::{PyShootingBvpSolution, PyShootingBvpSolver};
 use crate::stiff_api::{
-    PyPreparedStiffSolver, PyStiffPostprocessPlan, PyStiffPreset, PyStiffSolverRequest,
+    PyPreparedStiffSolver, PyStiffPostprocessPlan, PyStiffPreset, PyStiffSegmentSession,
+    PyStiffSolverRequest,
 };
 use crate::symbolic_arrays::{PyExprMatrix, PyExprVector};
 use crate::system::{LambdifiedSystem, SymbolicSystem};
@@ -128,7 +133,12 @@ fn _native(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyStiffPreset>()?;
     module.add_class::<PyStiffSolverRequest>()?;
     module.add_class::<PyPreparedStiffSolver>()?;
+    module.add_class::<PyStiffSegmentSession>()?;
     module.add_class::<PyStiffPostprocessPlan>()?;
+    module.add_class::<PyIvpEvent>()?;
+    module.add_class::<PyIvpEventOptions>()?;
+    module.add_class::<PyIvpEventOccurrence>()?;
+    module.add_class::<PyCancellationToken>()?;
     module.add_class::<LambdifiedExpr>()?;
     module.add_class::<Lsode2PythonSolver>()?;
     module.add_class::<Lsode2Solution>()?;
@@ -332,7 +342,7 @@ mod tests {
         assert_eq!(be.layouts(), vec!["dense"]);
         assert_eq!(
             capabilities("nonstiff").unwrap().telemetry_modes(),
-            vec!["off"]
+            vec!["off", "counters", "timings", "detailed"]
         );
         assert!(capabilities("unknown").is_err());
 

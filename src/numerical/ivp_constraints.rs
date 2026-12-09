@@ -1,0 +1,195 @@
+//! Shared, solver-independent constraints for IVP state vectors.
+
+use std::error::Error;
+use std::fmt;
+
+/// Per-component hard state limits. `None` means that side is unbounded.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IvpStateBounds {
+    lower: Vec<Option<f64>>,
+    upper: Vec<Option<f64>>,
+}
+
+/// Invalid bounds configuration, rejected before numerical callbacks run.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum IvpStateBoundsConfigError {
+    #[error("lower and upper bounds must have the same non-zero dimension")]
+    DimensionMismatch { lower: usize, upper: usize },
+    #[error("state bound at component {component} must be finite")]
+    NonFiniteBound { component: usize },
+    #[error("lower bound exceeds upper bound at component {component}")]
+    ReversedBounds { component: usize },
+}
+
+/// First state component found outside its configured hard interval.
+///
+/// Equality compares IEEE-754 bit patterns so the diagnostic remains usable
+/// inside typed solver errors without weakening their `Eq` contract.
+#[derive(Debug, Clone, Copy)]
+pub struct IvpStateBoundViolation {
+    time: f64,
+    component: usize,
+    value: f64,
+    lower: Option<f64>,
+    upper: Option<f64>,
+}
+
+impl IvpStateBounds {
+    pub fn try_new(
+        lower: Vec<Option<f64>>,
+        upper: Vec<Option<f64>>,
+    ) -> Result<Self, IvpStateBoundsConfigError> {
+        if lower.is_empty() || lower.len() != upper.len() {
+            return Err(IvpStateBoundsConfigError::DimensionMismatch {
+                lower: lower.len(),
+                upper: upper.len(),
+            });
+        }
+        for component in 0..lower.len() {
+            let lo = lower[component];
+            let hi = upper[component];
+            if lo.is_some_and(|value| !value.is_finite())
+                || hi.is_some_and(|value| !value.is_finite())
+            {
+                return Err(IvpStateBoundsConfigError::NonFiniteBound { component });
+            }
+            if matches!((lo, hi), (Some(lo), Some(hi)) if lo > hi) {
+                return Err(IvpStateBoundsConfigError::ReversedBounds { component });
+            }
+        }
+        Ok(Self { lower, upper })
+    }
+
+    pub fn dimension(&self) -> usize {
+        self.lower.len()
+    }
+
+    /// True when neither side constrains any component.
+    pub fn is_unbounded(&self) -> bool {
+        self.lower.iter().all(Option::is_none) && self.upper.iter().all(Option::is_none)
+    }
+
+    pub fn validate_dimension(&self, dimension: usize) -> Result<(), IvpStateBoundsConfigError> {
+        if self.dimension() != dimension {
+            return Err(IvpStateBoundsConfigError::DimensionMismatch {
+                lower: self.dimension(),
+                upper: dimension,
+            });
+        }
+        Ok(())
+    }
+
+    /// Return the first violation without allocating or modifying the state.
+    pub(crate) fn violation(&self, time: f64, state: &[f64]) -> Option<IvpStateBoundViolation> {
+        state.iter().enumerate().find_map(|(component, &value)| {
+            let lower = self.lower[component];
+            let upper = self.upper[component];
+            let outside = !value.is_finite()
+                || lower.is_some_and(|bound| value < bound)
+                || upper.is_some_and(|bound| value > bound);
+            outside.then_some(IvpStateBoundViolation {
+                time,
+                component,
+                value,
+                lower,
+                upper,
+            })
+        })
+    }
+}
+
+impl IvpStateBoundViolation {
+    pub fn time(self) -> f64 {
+        self.time
+    }
+
+    pub fn component(self) -> usize {
+        self.component
+    }
+
+    pub fn value(self) -> f64 {
+        self.value
+    }
+
+    pub fn lower(self) -> Option<f64> {
+        self.lower
+    }
+
+    pub fn upper(self) -> Option<f64> {
+        self.upper
+    }
+}
+
+impl PartialEq for IvpStateBoundViolation {
+    fn eq(&self, other: &Self) -> bool {
+        self.time.to_bits() == other.time.to_bits()
+            && self.component == other.component
+            && self.value.to_bits() == other.value.to_bits()
+            && option_f64_bits_eq(self.lower, other.lower)
+            && option_f64_bits_eq(self.upper, other.upper)
+    }
+}
+
+impl Eq for IvpStateBoundViolation {}
+
+fn option_f64_bits_eq(left: Option<f64>, right: Option<f64>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => left.to_bits() == right.to_bits(),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+impl fmt::Display for IvpStateBoundViolation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "IVP state component {}={} at t={} is outside [{:?}, {:?}]",
+            self.component, self.value, self.time, self.lower, self.upper
+        )
+    }
+}
+
+impl Error for IvpStateBoundViolation {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounds_validate_configuration_and_report_first_violation() {
+        let bounds =
+            IvpStateBounds::try_new(vec![Some(0.0), None], vec![Some(2.0), Some(4.0)]).unwrap();
+        bounds.validate_dimension(2).unwrap();
+        assert!(bounds.violation(0.5, &[1.0, 4.0]).is_none());
+        let violation = bounds.violation(0.5, &[1.0, 4.1]).unwrap();
+        assert_eq!(violation.component(), 1);
+        assert_eq!(violation.value(), 4.1);
+        assert_eq!(violation.upper(), Some(4.0));
+        assert!(matches!(
+            bounds.validate_dimension(1),
+            Err(IvpStateBoundsConfigError::DimensionMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn bounds_reject_nonfinite_and_reversed_limits() {
+        assert!(matches!(
+            IvpStateBounds::try_new(vec![Some(f64::NEG_INFINITY)], vec![None]),
+            Err(IvpStateBoundsConfigError::NonFiniteBound { component: 0 })
+        ));
+        assert!(matches!(
+            IvpStateBounds::try_new(vec![Some(2.0)], vec![Some(1.0)]),
+            Err(IvpStateBoundsConfigError::ReversedBounds { component: 0 })
+        ));
+    }
+
+    #[test]
+    fn all_unbounded_components_are_recognized_as_a_noop_policy() {
+        let bounds = IvpStateBounds::try_new(vec![None, None], vec![None, None]).unwrap();
+        assert!(bounds.is_unbounded());
+
+        let bounded = IvpStateBounds::try_new(vec![Some(0.0)], vec![None]).unwrap();
+        assert!(!bounded.is_unbounded());
+    }
+}

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use crate::errors::{
     CallbackFailureState, InvalidConfigurationError, SolverPanicState, UnsupportedOptionError,
 };
-use nalgebra::DVector;
+use nalgebra::{DMatrix, DVector};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict};
 use rustedscithe_core::Utils::postprocessing::{
@@ -27,9 +27,10 @@ use rustedscithe_core::numerical::Radau::api::{
 };
 use rustedscithe_core::numerical::SolverTelemetryMode;
 use rustedscithe_core::numerical::StiffAPI::{
-    PreparedStiffSolver, StiffCallbackPolicy, StiffFrontend, StiffMatrixLayout,
-    StiffPostprocessError, StiffPreset, StiffPresetApplicability, StiffRestartError,
-    StiffSolveError, StiffSolveOutcome, StiffSolverKind, StiffSolverRequest,
+    IvpStateBounds, PreparedStiffSolver, StiffCallbackPolicy, StiffEventSetupError, StiffFrontend,
+    StiffMatrixLayout, StiffPostprocessError, StiffPreset, StiffPresetApplicability,
+    StiffRestartError, StiffSegmentAttemptReport, StiffSegmentSession, StiffSolveError,
+    StiffSolveOutcome, StiffSolverKind, StiffSolverRequest, StiffTelemetrySnapshot,
 };
 use rustedscithe_core::numerical::logging::SolverLogLevel;
 use rustedscithe_core::symbolic::symbolic_engine::Expr;
@@ -37,8 +38,10 @@ use rustedscithe_core::symbolic::symbolic_engine::Expr;
 use crate::aot::{generated_config, symbolic_backend};
 use crate::bdf::{BdfSolution, map_bdf_error, validate_route};
 use crate::be::{BackwardEulerSolution, map_be_error};
+use crate::cancellation::PyCancellationToken;
 use crate::contract::SolverOptions;
 use crate::expr::PyExpr;
+use crate::ivp_events::{PyIvpEvent, PyIvpEventOccurrence, PyIvpEventOptions};
 use crate::lsode2::{Lsode2Solution, map_lsode2_error};
 use crate::parameter_loop::{PyIvpParameterLoopPoint, run_parameter_loop};
 use crate::radau::{RadauSolution, map_radau_error};
@@ -68,6 +71,16 @@ pub struct PyStiffSolverRequest {
 #[pyclass(name = "PreparedStiffSolver", module = "rustedscithe", unsendable)]
 pub struct PyPreparedStiffSolver {
     inner: PreparedStiffSolver,
+    callback_failure: Option<CallbackFailureState>,
+    callback_route: Option<String>,
+    panic_state: SolverPanicState,
+}
+
+/// Transactional owner for repeated candidate segments over one prepared
+/// stiff route. Only successful segments replace the published output.
+#[pyclass(name = "StiffSegmentSession", module = "rustedscithe", unsendable)]
+pub struct PyStiffSegmentSession {
+    inner: StiffSegmentSession,
     callback_failure: Option<CallbackFailureState>,
     callback_route: Option<String>,
     panic_state: SolverPanicState,
@@ -139,7 +152,7 @@ impl PyStiffSolverRequest {
     /// Build a native BDF request. Its full route and numerical settings are
     /// represented by `SolverOptions` plus the BDF-specific arguments here.
     #[staticmethod]
-    #[pyo3(signature=(expressions, state_variables, time_variable, y0, t0, t_end, max_step, rtol=1e-6, atol=1e-8, options=None, parameters=None, parameter_values=None, first_step=None, max_bdf_order=5, max_steps=1_000_000))]
+    #[pyo3(signature=(expressions, state_variables, time_variable, y0, t0, t_end, max_step, rtol=1e-6, atol=1e-8, options=None, parameters=None, parameter_values=None, first_step=None, max_bdf_order=5, max_steps=1_000_000, sample_count=None, sample_times=None))]
     #[allow(clippy::too_many_arguments)]
     fn bdf(
         expressions: Vec<PyExpr>,
@@ -157,6 +170,8 @@ impl PyStiffSolverRequest {
         first_step: Option<f64>,
         max_bdf_order: usize,
         max_steps: usize,
+        sample_count: Option<usize>,
+        sample_times: Option<Vec<f64>>,
     ) -> PyResult<Self> {
         if expressions.is_empty() || expressions.len() != state_variables.len() {
             return Err(InvalidConfigurationError::new_err(
@@ -222,6 +237,12 @@ impl PyStiffSolverRequest {
         .with_lambdify_execution_policy(execution_policy)
         .with_telemetry_mode(telemetry)
         .with_logging_level(logging);
+        let sample_grid = crate::bdf::bdf_sample_grid(t0, t_end, sample_count, sample_times)?;
+        if let Some(grid) = sample_grid {
+            config = config
+                .try_with_sample_grid(grid)
+                .map_err(|error| InvalidConfigurationError::new_err(error.to_string()))?;
+        }
         if options.execution() == "aot" {
             config = config.with_generated_backend_config(generated_config(&options)?);
         }
@@ -368,7 +389,7 @@ impl PyStiffSolverRequest {
     /// Build a native Radau request, including the initial state required by
     /// its solve lifecycle and optional dense-output retention.
     #[staticmethod]
-    #[pyo3(signature=(expressions, state_variables, time_variable, y0, t0, t_end, max_step, rtol=1e-3, atol=1e-6, options=None, parameters=None, jacobian=None, output="final", sample_times=None, first_step=None, max_steps=1_000_000, max_newton_iterations=6, max_retries=12, parameter_values=None))]
+    #[pyo3(signature=(expressions, state_variables, time_variable, y0, t0, t_end, max_step, rtol=1e-3, atol=1e-6, options=None, parameters=None, jacobian=None, output="final", sample_times=None, first_step=None, max_steps=1_000_000, max_newton_iterations=6, max_retries=12, parameter_values=None, sample_count=None))]
     #[allow(clippy::too_many_arguments)]
     fn radau(
         expressions: Vec<PyExpr>,
@@ -390,6 +411,7 @@ impl PyStiffSolverRequest {
         max_newton_iterations: usize,
         max_retries: usize,
         parameter_values: Option<Vec<f64>>,
+        sample_count: Option<usize>,
     ) -> PyResult<Self> {
         crate::radau::validate_names(&state_variables, "state_variables", false)?;
         if expressions.len() != state_variables.len() {
@@ -503,26 +525,20 @@ impl PyStiffSolverRequest {
         }
         let (frontend, telemetry, execution_policy, matrix_layout) =
             crate::radau::validate_route(&options)?;
-        let output = match (output.trim().to_ascii_lowercase().as_str(), sample_times) {
+        let output_name = output.trim().to_ascii_lowercase();
+        let sample_grid = crate::bdf::bdf_sample_grid(t0, t_end, sample_count, sample_times)?;
+        let output = match (output_name.as_str(), sample_grid) {
             ("final" | "final_only", None) => RadauOutputPolicy::FinalOnly,
             ("dense", None) => RadauOutputPolicy::Dense,
-            ("sampled", Some(times)) => {
-                if times.is_empty() {
-                    return Err(InvalidConfigurationError::new_err(
-                        "sample_times must not be empty for output='sampled'",
-                    ));
-                }
-                crate::radau::finite_vector(&times, "sample_times")?;
-                RadauOutputPolicy::Sampled(times)
-            }
+            ("sampled", Some(grid)) => RadauOutputPolicy::Sampled(grid.times().to_vec()),
             ("sampled", None) => {
                 return Err(InvalidConfigurationError::new_err(
-                    "sample_times are required when output='sampled'",
+                    "output='sampled' requires sample_times or sample_count",
                 ));
             }
             ("final" | "final_only" | "dense", Some(_)) => {
                 return Err(InvalidConfigurationError::new_err(
-                    "sample_times are only valid when output='sampled'",
+                    "sample_times/sample_count are only valid when output='sampled'",
                 ));
             }
             _ => {
@@ -599,7 +615,7 @@ impl PyStiffSolverRequest {
     /// Build an LSODE2 request with independently selectable controller and
     /// native/Bridge execution policies.
     #[staticmethod]
-    #[pyo3(signature=(expressions, state_variables, time_variable, y0, t0, t_end, max_step, rtol=1e-6, atol=1e-8, options=None, method="bdf", parameters=None, parameter_values=None, native_execution="native", max_step_attempts=200_000, max_accepted_steps=200_000, first_step=None, residual_callback=None, jacobian_callback=None))]
+    #[pyo3(signature=(expressions, state_variables, time_variable, y0, t0, t_end, max_step, rtol=1e-6, atol=1e-8, options=None, method="bdf", parameters=None, parameter_values=None, native_execution="native", max_step_attempts=200_000, max_accepted_steps=200_000, first_step=None, residual_callback=None, jacobian_callback=None, sample_count=None, sample_times=None))]
     #[allow(clippy::too_many_arguments)]
     fn lsode2(
         expressions: Vec<PyExpr>,
@@ -621,6 +637,8 @@ impl PyStiffSolverRequest {
         first_step: Option<f64>,
         residual_callback: Option<Py<PyAny>>,
         jacobian_callback: Option<Py<PyAny>>,
+        sample_count: Option<usize>,
+        sample_times: Option<Vec<f64>>,
     ) -> PyResult<Self> {
         crate::lsode2::validate_names(&state_variables, "state_variables")?;
         crate::lsode2::finite_vector(&y0, "y0")?;
@@ -804,6 +822,9 @@ impl PyStiffSolverRequest {
         if let Some((callbacks, _)) = &callback_pair {
             config = config.with_analytical_callback_bundle(callbacks.clone());
         }
+        if let Some(grid) = crate::bdf::bdf_sample_grid(t0, t_end, sample_count, sample_times)? {
+            config = config.with_sample_grid(grid);
+        }
         let callback_route = callback_pair.as_ref().map(|_| {
             format!(
                 "{}:{}:{}",
@@ -840,18 +861,62 @@ impl PyStiffSolverRequest {
         Ok(())
     }
 
-    /// Apply a native profile and prepare the configured solver.
-    #[pyo3(signature=(preset=None))]
-    fn prepare(
+    /// Prepare a solver and transfer it into an atomic segment owner.
+    #[pyo3(signature=(initial_time, initial_state, parameter_values, preset=None, lower_bounds=None, upper_bounds=None))]
+    fn prepare_segment_session(
         &mut self,
+        initial_time: f64,
+        initial_state: Vec<f64>,
+        parameter_values: Vec<f64>,
         preset: Option<PyRef<'_, PyStiffPreset>>,
-    ) -> PyResult<PyPreparedStiffSolver> {
+        lower_bounds: Option<Vec<Option<f64>>>,
+        upper_bounds: Option<Vec<Option<f64>>>,
+    ) -> PyResult<PyStiffSegmentSession> {
+        crate::radau::finite_vector(&initial_state, "initial_state")?;
+        crate::radau::finite_vector(&parameter_values, "parameter_values")?;
+        let bounds = parse_stiff_state_bounds(lower_bounds, upper_bounds)?;
         let request = self.inner.take().ok_or_else(|| {
             InvalidConfigurationError::new_err("StiffSolverRequest has already been consumed")
         })?;
-        let prepared = request
-            .prepare(preset.as_deref().map(|profile| &profile.inner))
-            .map_err(map_prepare_error)?;
+        let preset = preset.as_deref().map(|profile| &profile.inner);
+        let prepared = match bounds {
+            Some(bounds) => request.prepare_with_state_bounds(preset, bounds),
+            None => request.prepare(preset),
+        }
+        .map_err(map_prepare_error)?;
+        let prepared = StiffSegmentSession::new(
+            prepared,
+            initial_time,
+            DVector::from_vec(initial_state),
+            DVector::from_vec(parameter_values),
+        )
+        .map_err(map_restart_error)?;
+        Ok(PyStiffSegmentSession {
+            inner: prepared,
+            callback_failure: self.callback_failure.take(),
+            callback_route: self.callback_route.take(),
+            panic_state: SolverPanicState::default(),
+        })
+    }
+
+    /// Apply a native profile and prepare the configured solver.
+    #[pyo3(signature=(preset=None, lower_bounds=None, upper_bounds=None))]
+    fn prepare(
+        &mut self,
+        preset: Option<PyRef<'_, PyStiffPreset>>,
+        lower_bounds: Option<Vec<Option<f64>>>,
+        upper_bounds: Option<Vec<Option<f64>>>,
+    ) -> PyResult<PyPreparedStiffSolver> {
+        let bounds = parse_stiff_state_bounds(lower_bounds, upper_bounds)?;
+        let request = self.inner.take().ok_or_else(|| {
+            InvalidConfigurationError::new_err("StiffSolverRequest has already been consumed")
+        })?;
+        let preset = preset.as_deref().map(|profile| &profile.inner);
+        let prepared = match bounds {
+            Some(bounds) => request.prepare_with_state_bounds(preset, bounds),
+            None => request.prepare(preset),
+        }
+        .map_err(map_prepare_error)?;
         Ok(PyPreparedStiffSolver {
             inner: prepared,
             callback_failure: self.callback_failure.take(),
@@ -859,6 +924,33 @@ impl PyStiffSolverRequest {
             panic_state: SolverPanicState::default(),
         })
     }
+}
+
+fn parse_stiff_state_bounds(
+    lower: Option<Vec<Option<f64>>>,
+    upper: Option<Vec<Option<f64>>>,
+) -> PyResult<Option<IvpStateBounds>> {
+    if lower.is_none() && upper.is_none() {
+        return Ok(None);
+    }
+    let dimension = lower
+        .as_ref()
+        .map(Vec::len)
+        .or_else(|| upper.as_ref().map(Vec::len))
+        .unwrap_or_default();
+    let lower = lower.unwrap_or_else(|| vec![None; dimension]);
+    let upper = upper.unwrap_or_else(|| vec![None; dimension]);
+    IvpStateBounds::try_new(lower, upper)
+        .map(|bounds| (!bounds.is_unbounded()).then_some(bounds))
+        .map_err(|error| {
+            crate::errors::annotate_native(
+                InvalidConfigurationError::new_err(error.to_string()),
+                "configuration",
+                "stiff_api",
+                "state_bounds",
+                "IvpStateBoundsConfigError",
+            )
+        })
 }
 
 #[pymethods]
@@ -890,6 +982,61 @@ impl PyPreparedStiffSolver {
             PreparedStiffSolver::BackwardEuler(solver) => Some(solver.get_status()),
             PreparedStiffSolver::Lsode2(solver) => Some(solver.status().to_owned()),
         }
+    }
+
+    /// Configure localized scalar events on a route with native support.
+    /// BDF, Radau, Backward Euler and native LSODE2 are supported; LSODE2
+    /// bridge/probe routes return an explicit unsupported-capability error.
+    fn try_set_events(
+        &mut self,
+        events: Vec<PyIvpEvent>,
+        options: PyRef<'_, PyIvpEventOptions>,
+    ) -> PyResult<()> {
+        self.inner
+            .try_set_events(
+                events.into_iter().map(|event| event.inner).collect(),
+                options.inner,
+            )
+            .map_err(map_event_setup_error)
+    }
+
+    /// Disable event detection without changing the prepared IVP model.
+    fn clear_events(&mut self) {
+        self.inner.clear_events();
+    }
+
+    /// Event route capability: `supported` or `unsupported`.
+    #[getter]
+    fn event_capability(&self) -> &'static str {
+        match self.inner.kind() {
+            StiffSolverKind::Bdf | StiffSolverKind::Radau | StiffSolverKind::BackwardEuler => {
+                "supported"
+            }
+            StiffSolverKind::Lsode2 => {
+                if self
+                    .inner
+                    .as_lsode2()
+                    .is_some_and(|solver| solver.supports_event_monitor())
+                {
+                    "supported"
+                } else {
+                    "unsupported"
+                }
+            }
+        }
+    }
+
+    /// Copy the current attempt's bounded event occurrences.
+    /// Returns `None` for routes where events are not supported or configured.
+    #[getter]
+    fn event_occurrences(&self) -> Option<Vec<PyIvpEventOccurrence>> {
+        self.inner.event_occurrences().map(|occurrences| {
+            occurrences
+                .iter()
+                .cloned()
+                .map(PyIvpEventOccurrence::from)
+                .collect()
+        })
     }
 
     /// Copy the retained native trajectory into owned NumPy arrays.
@@ -1268,6 +1415,432 @@ impl PyPreparedStiffSolver {
             stiff_outcome_to_python(py, &self.inner, outcome)
         })
     }
+
+    /// Execute one solve and return its outcome together with opt-in native
+    /// diagnostics. Failed numerical attempts are represented in the report
+    /// and never expose their partial trajectory as a solution.
+    #[pyo3(signature=(cancellation=None))]
+    fn solve_with_report<'py>(
+        &mut self,
+        py: Python<'py>,
+        cancellation: Option<PyRef<'_, PyCancellationToken>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let solver_name = solver_name(self.inner.kind());
+        let route = self
+            .callback_route
+            .as_deref()
+            .unwrap_or("stiff_api")
+            .to_owned();
+        let panic_state = self.panic_state.clone();
+        panic_state.run("solve_with_report", solver_name, &route, || {
+            if let Some(failure) = &self.callback_failure {
+                failure.clear();
+            }
+            let cancellation = cancellation.map(|token| token.inner.clone());
+            let event_report = solve_detached_on_owner_thread(py, &mut self.inner, cancellation);
+            let termination = event_report.termination.map(termination_name);
+            let report = event_report.report;
+            let root = PyDict::new(py);
+            root.set_item("solve_id", report.solve_id)?;
+            root.set_item("solver", solver_name)?;
+            root.set_item(
+                "cancellation",
+                cancellation_disposition_name(report.cancellation_at_return),
+            )?;
+            root.set_item("completed", report.result.is_ok())?;
+            root.set_item("termination", termination)?;
+            root.set_item(
+                "event_occurrences",
+                event_report.event_occurrences.map(|occurrences| {
+                    occurrences
+                        .into_iter()
+                        .map(PyIvpEventOccurrence::from)
+                        .collect::<Vec<_>>()
+                }),
+            )?;
+            root.set_item(
+                "python_callback_error",
+                self.callback_failure
+                    .as_ref()
+                    .and_then(CallbackFailureState::message),
+            )?;
+            if let Some(callback) = report.callback_failure_diagnostic() {
+                let diagnostic = PyDict::new(py);
+                diagnostic.set_item("evaluation", format!("{:?}", callback.evaluation))?;
+                diagnostic.set_item("reason", format!("{:?}", callback.reason))?;
+                diagnostic.set_item("element_index", callback.element_index)?;
+                diagnostic.set_item("time", callback.callback_time)?;
+                root.set_item("callback_failure", diagnostic)?;
+            } else {
+                root.set_item("callback_failure", py.None())?;
+            }
+
+            if let Some(telemetry) = &report.telemetry {
+                let telemetry_dict = match &telemetry.snapshot {
+                    StiffTelemetrySnapshot::Radau(snapshot) => {
+                        radau_attempt_telemetry_dict(py, snapshot)?
+                    }
+                    _ => self.telemetry_snapshot(py)?,
+                };
+                telemetry_dict.set_item("solve_id", telemetry.solve_id)?;
+                root.set_item("telemetry", telemetry_dict)?;
+                root.set_item("telemetry_scope", telemetry_scope_name(telemetry.scope))?;
+            } else {
+                root.set_item("telemetry", py.None())?;
+                root.set_item("telemetry_scope", py.None())?;
+            }
+
+            if let Some(partial) = &report.partial_trajectory {
+                let diagnostic = PyDict::new(py);
+                diagnostic.set_item("diagnostic_only", true)?;
+                diagnostic.set_item("solve_id", partial.solve_id)?;
+                diagnostic.set_item("accepted_steps", partial.accepted_steps)?;
+                diagnostic.set_item(
+                    "time",
+                    crate::numpy_support::vector(py, partial.axis.as_slice()),
+                )?;
+                let rows = partial
+                    .values
+                    .row_iter()
+                    .map(|row| row.iter().copied().collect::<Vec<_>>())
+                    .collect::<Vec<_>>();
+                diagnostic.set_item("values", crate::numpy_support::matrix(py, &rows)?)?;
+                root.set_item("partial_trajectory", diagnostic)?;
+            } else {
+                root.set_item("partial_trajectory", py.None())?;
+            }
+
+            match report.result {
+                Ok(outcome) => {
+                    root.set_item("result", stiff_outcome_to_python(py, &self.inner, outcome)?)?;
+                    root.set_item("error", py.None())?;
+                }
+                Err(error) => {
+                    root.set_item("result", py.None())?;
+                    root.set_item("error", stiff_attempt_error_dict(py, &error)?)?;
+                }
+            }
+            Ok(root)
+        })
+    }
+}
+
+#[pymethods]
+impl PyStiffSegmentSession {
+    /// Solver family owned by this transactional segment session.
+    #[getter]
+    fn solver(&self) -> &'static str {
+        solver_name(self.inner.solver_kind())
+    }
+
+    /// Numeric parameter vector associated with the last committed segment.
+    #[getter]
+    fn committed_parameter_values(&self) -> Vec<f64> {
+        self.inner.committed_parameter_values().as_slice().to_vec()
+    }
+
+    /// Configure scalar events for subsequent segments without rebuilding callbacks.
+    fn try_set_events(
+        &mut self,
+        events: Vec<PyIvpEvent>,
+        options: PyRef<'_, PyIvpEventOptions>,
+    ) -> PyResult<()> {
+        self.inner
+            .try_set_events(
+                events.into_iter().map(|event| event.inner).collect(),
+                options.inner,
+            )
+            .map_err(map_event_setup_error)
+    }
+
+    /// Disable event detection while preserving events from the committed segment.
+    fn clear_events(&mut self) {
+        self.inner.clear_events();
+    }
+
+    /// Advance from the committed endpoint with a candidate parameter vector.
+    /// The candidate is published only on success; failures retain diagnostics.
+    #[pyo3(signature=(t_end, parameter_values, cancellation=None))]
+    fn try_advance<'py>(
+        &mut self,
+        py: Python<'py>,
+        t_end: f64,
+        parameter_values: Vec<f64>,
+        cancellation: Option<PyRef<'_, PyCancellationToken>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        if !t_end.is_finite() {
+            return Err(InvalidConfigurationError::new_err("t_end must be finite"));
+        }
+        crate::radau::finite_vector(&parameter_values, "parameter_values")?;
+        if let Some(failure) = &self.callback_failure {
+            failure.clear();
+        }
+        let token = cancellation.map(|token| token.inner.clone());
+        let solver = solver_name(self.inner.solver_kind());
+        let route = self.callback_route.as_deref().unwrap_or("stiff_api");
+        let panic_state = self.panic_state.clone();
+        panic_state.run("segment_advance", solver, route, || {
+            let report = advance_segment_detached(
+                py,
+                &mut self.inner,
+                t_end,
+                DVector::from_vec(parameter_values),
+                token,
+            );
+            segment_attempt_report_dict(
+                py,
+                report,
+                self.inner
+                    .last_committed_solution()
+                    .map(|solution| (&solution.x_mesh, &solution.values)),
+                self.callback_failure.as_ref(),
+            )
+        })
+    }
+
+    /// Retry from the committed endpoint using its committed parameter vector.
+    #[pyo3(signature=(t_end, cancellation=None))]
+    fn retry_committed<'py>(
+        &mut self,
+        py: Python<'py>,
+        t_end: f64,
+        cancellation: Option<PyRef<'_, PyCancellationToken>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        if !t_end.is_finite() {
+            return Err(InvalidConfigurationError::new_err("t_end must be finite"));
+        }
+        if let Some(failure) = &self.callback_failure {
+            failure.clear();
+        }
+        let token = cancellation.map(|token| token.inner.clone());
+        let solver = solver_name(self.inner.solver_kind());
+        let route = self.callback_route.as_deref().unwrap_or("stiff_api");
+        let panic_state = self.panic_state.clone();
+        panic_state.run("segment_retry", solver, route, || {
+            let report = retry_segment_detached(py, &mut self.inner, t_end, token);
+            segment_attempt_report_dict(
+                py,
+                report,
+                self.inner
+                    .last_committed_solution()
+                    .map(|solution| (&solution.x_mesh, &solution.values)),
+                self.callback_failure.as_ref(),
+            )
+        })
+    }
+
+    /// Return detached NumPy arrays for the last committed trajectory, if any.
+    fn last_committed_arrays<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<
+        Option<(
+            Bound<'py, numpy::PyArray1<f64>>,
+            Bound<'py, numpy::PyArray2<f64>>,
+        )>,
+    > {
+        let Some(solution) = self.inner.last_committed_solution() else {
+            return Ok(None);
+        };
+        let rows = solution
+            .values
+            .row_iter()
+            .map(|row| row.iter().copied().collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        Ok(Some((
+            crate::numpy_support::vector(py, solution.x_mesh.as_slice()),
+            crate::numpy_support::matrix(py, &rows)?,
+        )))
+    }
+
+    /// Event occurrences published by the last successful segment, if events were enabled.
+    #[getter]
+    fn committed_event_occurrences(&self) -> Option<Vec<PyIvpEventOccurrence>> {
+        self.inner.committed_event_occurrences().map(|events| {
+            events
+                .iter()
+                .cloned()
+                .map(PyIvpEventOccurrence::from)
+                .collect()
+        })
+    }
+}
+
+struct DetachedSegmentSession<'a> {
+    session: *mut StiffSegmentSession,
+    _exclusive_borrow: std::marker::PhantomData<&'a mut StiffSegmentSession>,
+}
+
+unsafe impl Send for DetachedSegmentSession<'_> {}
+
+impl DetachedSegmentSession<'_> {
+    fn advance(
+        self,
+        t_end: f64,
+        parameters: DVector<f64>,
+        cancellation: Option<rustedscithe_core::numerical::CancellationToken>,
+    ) -> StiffSegmentAttemptReport {
+        // SAFETY: this wrapper is created from an exclusive borrow and consumed
+        // synchronously on the Python object's owner thread by `Python::detach`.
+        unsafe { (&mut *self.session).try_advance(t_end, parameters, cancellation) }
+    }
+
+    fn retry(
+        self,
+        t_end: f64,
+        cancellation: Option<rustedscithe_core::numerical::CancellationToken>,
+    ) -> StiffSegmentAttemptReport {
+        // SAFETY: see `advance`; no pointer escapes the synchronous closure.
+        unsafe { (&mut *self.session).retry_committed(t_end, cancellation) }
+    }
+}
+
+fn advance_segment_detached(
+    py: Python<'_>,
+    session: &mut StiffSegmentSession,
+    t_end: f64,
+    parameters: DVector<f64>,
+    cancellation: Option<rustedscithe_core::numerical::CancellationToken>,
+) -> StiffSegmentAttemptReport {
+    let detached = DetachedSegmentSession {
+        session,
+        _exclusive_borrow: std::marker::PhantomData,
+    };
+    py.detach(move || detached.advance(t_end, parameters, cancellation))
+}
+
+fn retry_segment_detached(
+    py: Python<'_>,
+    session: &mut StiffSegmentSession,
+    t_end: f64,
+    cancellation: Option<rustedscithe_core::numerical::CancellationToken>,
+) -> StiffSegmentAttemptReport {
+    let detached = DetachedSegmentSession {
+        session,
+        _exclusive_borrow: std::marker::PhantomData,
+    };
+    py.detach(move || detached.retry(t_end, cancellation))
+}
+
+fn segment_attempt_report_dict<'py>(
+    py: Python<'py>,
+    report: StiffSegmentAttemptReport,
+    committed: Option<(&DVector<f64>, &DMatrix<f64>)>,
+    callback_failure: Option<&CallbackFailureState>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let root = PyDict::new(py);
+    root.set_item("solve_id", report.solve_id)?;
+    root.set_item("completed", report.result.is_ok())?;
+    root.set_item("termination", report.termination.map(termination_name))?;
+    root.set_item(
+        "cancellation",
+        cancellation_disposition_name(report.cancellation),
+    )?;
+    root.set_item(
+        "python_callback_error",
+        callback_failure.and_then(CallbackFailureState::message),
+    )?;
+    root.set_item(
+        "event_occurrences",
+        report.event_occurrences.map(|events| {
+            events
+                .into_iter()
+                .map(PyIvpEventOccurrence::from)
+                .collect::<Vec<_>>()
+        }),
+    )?;
+    if let Some(telemetry) = report.telemetry {
+        let snapshot = PyDict::new(py);
+        snapshot.set_item("solve_id", telemetry.solve_id)?;
+        snapshot.set_item("scope", telemetry_scope_name(telemetry.scope))?;
+        snapshot.set_item("native_snapshot", format!("{:?}", telemetry.snapshot))?;
+        root.set_item("telemetry", snapshot)?;
+    } else {
+        root.set_item("telemetry", py.None())?;
+    }
+    if let Some(partial) = report.partial_trajectory {
+        let diagnostic = PyDict::new(py);
+        diagnostic.set_item("diagnostic_only", true)?;
+        diagnostic.set_item("solve_id", partial.solve_id)?;
+        diagnostic.set_item("accepted_steps", partial.accepted_steps)?;
+        diagnostic.set_item(
+            "time",
+            crate::numpy_support::vector(py, partial.axis.as_slice()),
+        )?;
+        let rows = partial
+            .values
+            .row_iter()
+            .map(|row| row.iter().copied().collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        diagnostic.set_item("values", crate::numpy_support::matrix(py, &rows)?)?;
+        root.set_item("partial_trajectory", diagnostic)?;
+    } else {
+        root.set_item("partial_trajectory", py.None())?;
+    }
+    match report.result {
+        Ok(()) => {
+            if let Some((x_mesh, values)) = committed {
+                let result = PyDict::new(py);
+                result.set_item("samples", x_mesh.len())?;
+                if !x_mesh.is_empty() {
+                    result.set_item("final_time", x_mesh[x_mesh.len() - 1])?;
+                    result.set_item(
+                        "final_state",
+                        values
+                            .row(values.nrows() - 1)
+                            .iter()
+                            .copied()
+                            .collect::<Vec<_>>(),
+                    )?;
+                }
+                root.set_item("result", result)?;
+            } else {
+                root.set_item("result", py.None())?;
+            }
+            root.set_item("error", py.None())?;
+        }
+        Err(error) => {
+            root.set_item("result", py.None())?;
+            root.set_item("error", stiff_attempt_error_dict(py, &error)?)?;
+        }
+    }
+    Ok(root)
+}
+
+struct DetachedPreparedSolver<'a> {
+    solver: *mut PreparedStiffSolver,
+    _exclusive_borrow: std::marker::PhantomData<&'a mut PreparedStiffSolver>,
+}
+
+// PyO3's `detach` invokes its `FnOnce` synchronously on the calling thread,
+// while its internal SuspendAttach guard releases/restores the GIL. The
+// solver is !Send and must remain on the Python object's owner thread; this
+// narrow wrapper only satisfies `detach`'s conservative Send bound and is
+// never handed to a spawned task or retained after the call.
+unsafe impl Send for DetachedPreparedSolver<'_> {}
+
+impl DetachedPreparedSolver<'_> {
+    fn solve(
+        self,
+        cancellation: Option<rustedscithe_core::numerical::CancellationToken>,
+    ) -> rustedscithe_core::numerical::StiffAPI::StiffEventSolveAttemptReport {
+        // SAFETY: this wrapper is created from an exclusive borrow in
+        // `solve_detached_on_owner_thread` and consumed by its synchronous
+        // PyO3 detach closure on the same thread.
+        unsafe { (&mut *self.solver).try_solve_with_events_report(cancellation) }
+    }
+}
+
+fn solve_detached_on_owner_thread(
+    py: Python<'_>,
+    solver: &mut PreparedStiffSolver,
+    cancellation: Option<rustedscithe_core::numerical::CancellationToken>,
+) -> rustedscithe_core::numerical::StiffAPI::StiffEventSolveAttemptReport {
+    let detached = DetachedPreparedSolver {
+        solver,
+        _exclusive_borrow: std::marker::PhantomData,
+    };
+    py.detach(move || detached.solve(cancellation))
 }
 
 fn stiff_outcome_to_python(
@@ -1294,6 +1867,158 @@ fn stiff_outcome_to_python(
             Py::new(py, Lsode2Solution::from_solver(native)).map(Py::into_any)
         }
     }
+}
+
+fn cancellation_disposition_name(
+    value: rustedscithe_core::numerical::StiffAPI::StiffCancellationDisposition,
+) -> &'static str {
+    use rustedscithe_core::numerical::StiffAPI::StiffCancellationDisposition;
+    match value {
+        StiffCancellationDisposition::NotRequested => "not_requested",
+        StiffCancellationDisposition::CancelledBeforeStart => "cancelled_before_start",
+        StiffCancellationDisposition::ObservedBySolver => "observed_by_solver",
+        StiffCancellationDisposition::CompletedBeforeRequest => "completed_before_request",
+        StiffCancellationDisposition::RequestedButNotObserved => "requested_but_not_observed",
+    }
+}
+
+fn termination_name(
+    value: rustedscithe_core::numerical::StiffAPI::StiffAttemptTermination,
+) -> &'static str {
+    use rustedscithe_core::numerical::StiffAPI::StiffAttemptTermination;
+    match value {
+        StiffAttemptTermination::TimeBoundReached => "time_bound_reached",
+        StiffAttemptTermination::TerminalEvent => "terminal_event",
+    }
+}
+
+fn telemetry_scope_name(
+    value: rustedscithe_core::numerical::StiffAPI::StiffTelemetryScope,
+) -> &'static str {
+    use rustedscithe_core::numerical::StiffAPI::StiffTelemetryScope;
+    match value {
+        StiffTelemetryScope::Attempt => "attempt",
+        StiffTelemetryScope::AttemptAndPreparation => "attempt_and_preparation",
+        StiffTelemetryScope::SolverLifecycleCumulative => "solver_lifecycle_cumulative",
+    }
+}
+
+fn stiff_attempt_error_dict<'py>(
+    py: Python<'py>,
+    error: &rustedscithe_core::numerical::StiffAPI::StiffAttemptError,
+) -> PyResult<Bound<'py, PyDict>> {
+    use rustedscithe_core::numerical::StiffAPI::{
+        StiffAttemptError, StiffCancellationError, StiffSolveError,
+    };
+    let (category, native_kind) = match error {
+        StiffAttemptError::Solve(error) => match error {
+            StiffSolveError::Restart(_) => ("restart", "Restart".to_owned()),
+            StiffSolveError::Bdf(error) => ("solve", crate::errors::native_variant(error)),
+            StiffSolveError::Radau(error) => {
+                use rustedscithe_core::numerical::Radau::api::RadauErrorKind;
+                let kind = match error.kind() {
+                    RadauErrorKind::Cancelled => "Cancelled",
+                    RadauErrorKind::Configuration => "Configuration",
+                    RadauErrorKind::StateBounds => "StateBounds",
+                    RadauErrorKind::SymbolicSubstitution => "SymbolicSubstitution",
+                    RadauErrorKind::Callback => "Callback",
+                    RadauErrorKind::NonFiniteCallback => "NonFiniteCallback",
+                    RadauErrorKind::Shape => "Shape",
+                    RadauErrorKind::Newton => "Newton",
+                    RadauErrorKind::StepBudget => "StepBudget",
+                    RadauErrorKind::StepUnderflow => "StepUnderflow",
+                    RadauErrorKind::StepControl => "StepControl",
+                    RadauErrorKind::Unsupported => "Unsupported",
+                    RadauErrorKind::Workspace => "Workspace",
+                    RadauErrorKind::LinearSolve => "LinearSolve",
+                    RadauErrorKind::Output => "Output",
+                    RadauErrorKind::Event => "Event",
+                    RadauErrorKind::Aot => "Aot",
+                };
+                ("solve", kind.to_owned())
+            }
+            StiffSolveError::BackwardEuler(error) => {
+                ("solve", crate::errors::native_variant(error))
+            }
+            StiffSolveError::Lsode2(error) => ("solve", crate::errors::native_variant(error)),
+        },
+        StiffAttemptError::Cancelled(error) => match error {
+            StiffCancellationError::Bdf(error) => {
+                ("cancelled", crate::errors::native_variant(error))
+            }
+            StiffCancellationError::Radau(_) => ("cancelled", "Cancelled".to_owned()),
+            StiffCancellationError::BackwardEuler(error) => {
+                ("cancelled", crate::errors::native_variant(error))
+            }
+            StiffCancellationError::Lsode2(error) => {
+                ("cancelled", crate::errors::native_variant(error))
+            }
+            StiffCancellationError::BeforeStart { .. } => {
+                ("cancelled", "CancelledBeforeStart".to_owned())
+            }
+            StiffCancellationError::Unsupported { .. } => {
+                ("cancelled", "UnsupportedCancellation".to_owned())
+            }
+        },
+    };
+    let root = PyDict::new(py);
+    root.set_item("category", category)?;
+    root.set_item("native_kind", native_kind)?;
+    root.set_item("message", error.to_string())?;
+    let mut source_chain = Vec::new();
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        source_chain.push(cause.to_string());
+        source = cause.source();
+    }
+    root.set_item("source_chain", source_chain)?;
+    Ok(root)
+}
+
+fn radau_attempt_telemetry_dict<'py>(
+    py: Python<'py>,
+    report: &rustedscithe_core::numerical::Radau::api::RadauTelemetryReport,
+) -> PyResult<Bound<'py, PyDict>> {
+    use rustedscithe_core::numerical::Radau::api::RadauTelemetryMode;
+    let root = PyDict::new(py);
+    let mode = match report.mode {
+        RadauTelemetryMode::Off => "off",
+        RadauTelemetryMode::Counters => "counters",
+        RadauTelemetryMode::Timings => "timings",
+        RadauTelemetryMode::Detailed => "detailed",
+    };
+    root.set_item("solver", "radau")?;
+    root.set_item("mode", mode)?;
+    root.set_item("counters", report.counters.clone())?;
+    root.set_item("timings_ms", report.timings_ms.clone())?;
+    root.set_item("aot_artifact_keys", report.aot_artifact_keys.clone())?;
+    root.set_item("initial_h_abs", report.initial_h_abs)?;
+    let scopes = PyDict::new(py);
+    for (name, metadata) in &report.timing_scopes {
+        let scope = PyDict::new(py);
+        scope.set_item("kind", format!("{:?}", metadata.kind))?;
+        scope.set_item("parent", metadata.parent)?;
+        scopes.set_item(name, scope)?;
+    }
+    root.set_item("timing_scopes", scopes)?;
+    let adaptive_steps = report
+        .adaptive_steps
+        .iter()
+        .map(|step| {
+            let item = PyDict::new(py);
+            item.set_item("h_abs", step.h_abs)?;
+            item.set_item("error_norm", step.error_norm)?;
+            item.set_item("newton_iterations", step.newton_iterations)?;
+            item.set_item("accepted", step.accepted)?;
+            item.set_item("was_retry", step.was_retry)?;
+            item.set_item("next_h_abs", step.next_h_abs)?;
+            item.set_item("factor_invalidated", step.factor_invalidated)?;
+            item.set_item("jacobian_refreshed", step.jacobian_refreshed)?;
+            Ok(item)
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    root.set_item("adaptive_steps", adaptive_steps)?;
+    Ok(root)
 }
 
 fn solve_with_parameter_values(
@@ -1558,6 +2283,24 @@ fn map_prepare_error(error: rustedscithe_core::numerical::StiffAPI::StiffApiErro
             "stiff_api:preset",
             "DimensionMismatch",
         ),
+        StiffApiError::StateBoundsConfiguration { solver, source } => {
+            crate::errors::annotate_native(
+                InvalidConfigurationError::new_err(source.to_string()),
+                "configuration",
+                solver_name(solver),
+                "stiff_api:state_bounds",
+                "StateBoundsConfiguration",
+            )
+        }
+        StiffApiError::InitialStateOutsideBounds { solver, source } => {
+            crate::errors::annotate_native(
+                InvalidConfigurationError::new_err(source.to_string()),
+                "configuration",
+                solver_name(solver),
+                "stiff_api:state_bounds",
+                "InitialStateOutsideBounds",
+            )
+        }
         StiffApiError::SolverKindMismatch { selected, request } => crate::errors::annotate_native(
             InvalidConfigurationError::new_err(format!(
                 "hybrid settings select {selected:?}, but the numerical request is {request:?}"
@@ -1577,6 +2320,45 @@ fn map_solve_error(error: StiffSolveError) -> PyErr {
         StiffSolveError::Radau(error) => map_radau_error(error),
         StiffSolveError::BackwardEuler(error) => map_be_error(error),
         StiffSolveError::Lsode2(error) => map_lsode2_error(error),
+    }
+}
+
+fn map_event_setup_error(error: StiffEventSetupError) -> PyErr {
+    match error {
+        StiffEventSetupError::Unsupported { solver } => crate::errors::annotate_native(
+            UnsupportedOptionError::new_err(format!(
+                "localized events are not supported for the {solver:?} StiffAPI route"
+            )),
+            "configuration",
+            solver_name(solver),
+            "stiff_api:events",
+            "UnsupportedEventCapability",
+        ),
+        StiffEventSetupError::Bdf(error) => {
+            let native_kind = crate::errors::native_variant(&error);
+            crate::errors::annotate_native(
+                InvalidConfigurationError::new_err(error.to_string()),
+                "configuration",
+                "bdf",
+                "stiff_api:events",
+                &native_kind,
+            )
+        }
+        StiffEventSetupError::BackwardEuler(error) => crate::errors::annotate_native(
+            InvalidConfigurationError::new_err(error.to_string()),
+            "configuration",
+            "backward_euler",
+            "stiff_api:events",
+            "InvalidEventConfiguration",
+        ),
+        StiffEventSetupError::Radau(error) => crate::errors::annotate_native(
+            InvalidConfigurationError::new_err(error.to_string()),
+            "configuration",
+            "radau",
+            "stiff_api:events",
+            "InvalidEventConfiguration",
+        ),
+        StiffEventSetupError::Lsode2(error) => map_lsode2_error(error),
     }
 }
 
@@ -1612,6 +2394,13 @@ fn map_restart_error(error: StiffRestartError) -> PyErr {
             solver_name(solver),
             "stiff_api:restart",
             "InitialStateDimension",
+        ),
+        StiffRestartError::StateBoundViolation(violation) => crate::errors::annotate_native(
+            InvalidConfigurationError::new_err(violation.to_string()),
+            "restart",
+            "radau",
+            "stiff_api:restart",
+            "StateBoundViolation",
         ),
         StiffRestartError::Bdf(error) => map_bdf_error(error),
         StiffRestartError::Radau(error) => map_radau_error(error),

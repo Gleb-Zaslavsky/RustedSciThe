@@ -11,9 +11,9 @@ use super::config::{
 };
 use super::linear_backends::{FaerSparseBdfLinearBackend, FaithfulBandedBdfLinearBackend};
 use super::native_integration::{
-    Lsode2NativeIntegrationLimits, Lsode2NativeIntegrationSummary, Lsode2NativePartialState,
-    Lsode2NativeTerminationKind,
-    run_native_integration_for_method_with_policy_and_optional_callbacks,
+    Lsode2NativeEventError, Lsode2NativeIntegrationLimits, Lsode2NativeIntegrationSummary,
+    Lsode2NativePartialState, Lsode2NativeTerminationKind,
+    run_native_integration_for_method_with_policy_optional_callbacks_events_and_samples,
 };
 use super::native_jacobian::{
     NativeJacobianStorage, compile_native_sparse_aot_jacobian_with_parameter_handle_and_telemetry,
@@ -35,6 +35,14 @@ use crate::numerical::BDF::BDF_api::{
     BdfCancelledSnapshot, BdfSolveError, BdfSolverOptions, ODEsolver as BdfOdeSolver,
 };
 use crate::numerical::CancellationToken;
+use crate::numerical::interpolation::trajectory_sampling::{SampleGrid, SampleGridError};
+use crate::numerical::ivp_constraints::{
+    IvpStateBoundViolation, IvpStateBounds, IvpStateBoundsConfigError,
+};
+use crate::numerical::ivp_events::{
+    IvpEventConfigError, IvpEventDefinition, IvpEventEvaluationError, IvpEventMonitor,
+    IvpEventOccurrence, IvpEventOptions, PreparedIvpEvents,
+};
 use crate::numerical::logging::SolverLogGuard;
 pub use crate::numerical::logging::SolverLogLevel;
 use crate::symbolic::ivp_telemetry::{
@@ -111,9 +119,86 @@ pub enum Lsode2Error {
     GeneratedBackend(IvpBackendError),
     NativeStep(String),
     Bridge(BdfSolveError),
+    StateBoundsConfiguration(IvpStateBoundsConfigError),
+    StateBoundsMustBeSetBeforePreparation,
+    StateBoundViolation(IvpStateBoundViolation),
+    EventConfiguration(IvpEventConfigError),
+    EventEvaluation(IvpEventEvaluationError),
+    EventScan(Lsode2NativeEventError),
+    Sampling(Lsode2SamplingError),
     Cancelled {
         snapshot: Box<Lsode2CancelledSnapshot>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Lsode2SamplingError {
+    Grid(SampleGridError),
+    IntervalMismatch {
+        configured_start: f64,
+        configured_end: f64,
+        grid_start: f64,
+        grid_end: f64,
+    },
+    UnsupportedExecutionRoute,
+    MustBeConfiguredBeforePreparation,
+    DenseOutput(super::state::Lsode2DenseOutputError),
+    SampleBufferSizeOverflow {
+        times: usize,
+        variables: usize,
+    },
+    InconsistentSampleBuffers {
+        times: usize,
+        expected_values: usize,
+        actual_values: usize,
+    },
+}
+
+impl fmt::Display for Lsode2SamplingError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Grid(error) => write!(formatter, "invalid LSODE2 sample grid: {error}"),
+            Self::IntervalMismatch {
+                configured_start,
+                configured_end,
+                grid_start,
+                grid_end,
+            } => write!(
+                formatter,
+                "LSODE2 sample grid interval [{grid_start}, {grid_end}] does not match configured interval [{configured_start}, {configured_end}]"
+            ),
+            Self::UnsupportedExecutionRoute => formatter.write_str(
+                "LSODE2 native sampling requires the accepted-step NativeSolve execution route",
+            ),
+            Self::MustBeConfiguredBeforePreparation => formatter
+                .write_str("LSODE2 sample grid must be configured before solver preparation"),
+            Self::DenseOutput(error) => {
+                write!(formatter, "LSODE2 sample dense output failed: {error}")
+            }
+            Self::SampleBufferSizeOverflow { times, variables } => write!(
+                formatter,
+                "LSODE2 sampled output size overflows for {times} times and {variables} variables",
+            ),
+            Self::InconsistentSampleBuffers {
+                times,
+                expected_values,
+                actual_values,
+            } => write!(
+                formatter,
+                "LSODE2 sampled output has {times} times and {actual_values} values; expected {expected_values}",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Lsode2SamplingError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Grid(error) => Some(error),
+            Self::DenseOutput(error) => Some(error),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,6 +227,19 @@ impl fmt::Display for Lsode2Error {
             Self::GeneratedBackend(err) => write!(f, "{err}"),
             Self::NativeStep(message) => write!(f, "{message}"),
             Self::Bridge(error) => write!(f, "LSODE2 BDF bridge solve failed: {error}"),
+            Self::StateBoundsConfiguration(error) => {
+                write!(f, "invalid LSODE2 state bounds: {error}")
+            }
+            Self::StateBoundsMustBeSetBeforePreparation => {
+                f.write_str("LSODE2 state bounds must be set before preparation")
+            }
+            Self::StateBoundViolation(violation) => {
+                write!(f, "LSODE2 state bounds violated: {violation}")
+            }
+            Self::EventConfiguration(error) => write!(f, "invalid LSODE2 event setup: {error}"),
+            Self::EventEvaluation(error) => write!(f, "LSODE2 event evaluation failed: {error}"),
+            Self::EventScan(error) => write!(f, "LSODE2 accepted-step event scan failed: {error}"),
+            Self::Sampling(error) => error.fmt(f),
             Self::Cancelled { snapshot } => write!(
                 f,
                 "LSODE2 solve cancelled at t={} after {} accepted sample(s)",
@@ -157,9 +255,16 @@ impl std::error::Error for Lsode2Error {
         match self {
             Self::GeneratedBackend(error) => Some(error),
             Self::Bridge(error) => Some(error),
+            Self::StateBoundsConfiguration(error) => Some(error),
+            Self::StateBoundViolation(violation) => Some(violation),
+            Self::EventConfiguration(error) => Some(error),
+            Self::EventEvaluation(error) => Some(error),
+            Self::EventScan(error) => Some(error),
+            Self::Sampling(error) => Some(error),
             Self::UnsupportedBackend(_)
             | Self::InvalidConfig(_)
             | Self::NativeStep(_)
+            | Self::StateBoundsMustBeSetBeforePreparation
             | Self::Cancelled { .. } => None,
         }
     }
@@ -342,6 +447,10 @@ pub struct Lsode2Solver {
     last_native_switch_telemetry: Option<Lsode2SwitchTelemetry>,
     switch_telemetry_hints: Lsode2SwitchTelemetryHints,
     logging_level: SolverLogLevel,
+    state_bounds: Option<IvpStateBounds>,
+    events: Option<IvpEventMonitor>,
+    sample_grid: Option<SampleGrid>,
+    sampled_result: Option<(DVector<f64>, DMatrix<f64>)>,
 }
 
 impl Lsode2Solver {
@@ -351,7 +460,29 @@ impl Lsode2Solver {
         validate_parameter_config(&config)?;
         validate_controller_config(&config)?;
         validate_stop_condition_config(&config)?;
+        if let Some(grid) = config.sample_grid.as_ref() {
+            let (grid_start, grid_end) = grid.interval();
+            if (grid_start, grid_end) != (config.t0, config.t_bound) {
+                return Err(Lsode2Error::Sampling(
+                    Lsode2SamplingError::IntervalMismatch {
+                        configured_start: config.t0,
+                        configured_end: config.t_bound,
+                        grid_start,
+                        grid_end,
+                    },
+                ));
+            }
+            if !matches!(
+                config.native_execution,
+                Lsode2NativeExecutionConfig::NativeSolve { .. }
+            ) {
+                return Err(Lsode2Error::Sampling(
+                    Lsode2SamplingError::UnsupportedExecutionRoute,
+                ));
+            }
+        }
         let resolved_plan = config.resolve_plan();
+        let sample_grid = config.sample_grid.clone();
 
         let mut options = BdfSolverOptions::for_bdf(
             config.eq_system.clone(),
@@ -412,6 +543,10 @@ impl Lsode2Solver {
             last_native_switch_telemetry: None,
             switch_telemetry_hints: Lsode2SwitchTelemetryHints::default(),
             logging_level: SolverLogLevel::Off,
+            state_bounds: None,
+            events: None,
+            sample_grid,
+            sampled_result: None,
         })
     }
 
@@ -433,8 +568,148 @@ impl Lsode2Solver {
         self.logging_level
     }
 
+    /// Prepare event expressions for the native LSODE2 accepted-step route.
+    /// Bridge/probe routes are rejected because their accepted trajectory does
+    /// not expose this solver's native continuous interpolant contract.
+    pub fn try_set_events(
+        &mut self,
+        definitions: Vec<IvpEventDefinition>,
+        options: IvpEventOptions,
+    ) -> Result<(), Lsode2Error> {
+        if !matches!(
+            self.config.native_execution,
+            Lsode2NativeExecutionConfig::NativeSolve { .. }
+        ) {
+            return Err(Lsode2Error::UnsupportedBackend(
+                "LSODE2 events require the native_solve execution route",
+            ));
+        }
+        let parameters = self
+            .config
+            .equation_parameters
+            .as_deref()
+            .unwrap_or_default();
+        let prepared = PreparedIvpEvents::prepare(
+            definitions,
+            &self.config.arg,
+            &self.config.values,
+            parameters,
+        )
+        .map_err(Lsode2Error::EventConfiguration)?;
+        let parameter_values = self
+            .config
+            .equation_parameter_values
+            .as_ref()
+            .map_or(&[][..], DVector::as_slice);
+        let events = IvpEventMonitor::new(
+            prepared,
+            options,
+            parameter_values,
+            self.config.values.len(),
+        )
+        .map_err(Lsode2Error::EventEvaluation)?;
+        self.events = Some(events);
+        Ok(())
+    }
+
+    pub fn clear_events(&mut self) {
+        self.events = None;
+    }
+
+    pub fn events_configured(&self) -> bool {
+        self.events.is_some()
+    }
+
+    /// Configure solver-native output sampling. This is supported only by the
+    /// accepted-step NativeSolve route and must be set before preparation.
+    pub fn try_set_sample_grid(&mut self, grid: SampleGrid) -> Result<(), Lsode2SamplingError> {
+        if self.backend_prepared || self.bridge_prepared {
+            return Err(Lsode2SamplingError::MustBeConfiguredBeforePreparation);
+        }
+        if !matches!(
+            self.config.native_execution,
+            Lsode2NativeExecutionConfig::NativeSolve { .. }
+        ) {
+            return Err(Lsode2SamplingError::UnsupportedExecutionRoute);
+        }
+        let (grid_start, grid_end) = grid.interval();
+        if (grid_start, grid_end) != (self.config.t0, self.config.t_bound) {
+            return Err(Lsode2SamplingError::IntervalMismatch {
+                configured_start: self.config.t0,
+                configured_end: self.config.t_bound,
+                grid_start,
+                grid_end,
+            });
+        }
+        self.sample_grid = Some(grid);
+        self.config.sample_grid = self.sample_grid.clone();
+        self.sampled_result = None;
+        Ok(())
+    }
+
+    pub fn clear_sample_grid(&mut self) {
+        self.sample_grid = None;
+        self.config.sample_grid = None;
+        self.sampled_result = None;
+    }
+
+    pub fn with_sample_grid(mut self, grid: SampleGrid) -> Result<Self, Lsode2SamplingError> {
+        self.try_set_sample_grid(grid)?;
+        Ok(self)
+    }
+
+    /// Borrow the optional solver-native sampled output without copying.
+    pub fn sampled_result_ref(&self) -> Option<(&DVector<f64>, &DMatrix<f64>)> {
+        self.sampled_result
+            .as_ref()
+            .map(|(times, states)| (times, states))
+    }
+
+    pub fn supports_event_monitor(&self) -> bool {
+        matches!(
+            self.config.native_execution,
+            Lsode2NativeExecutionConfig::NativeSolve { .. }
+        )
+    }
+
+    pub fn event_occurrences(&self) -> Option<&[IvpEventOccurrence]> {
+        self.events.as_ref().map(IvpEventMonitor::occurrences)
+    }
+
     pub fn config(&self) -> &Lsode2ProblemConfig {
         &self.config
+    }
+
+    /// Configure optional hard bounds for all callback states before prepare.
+    ///
+    /// The guard covers native LSODE2 trial states and the BDF bridge route.
+    /// An out-of-bounds state is returned as a typed error before the user
+    /// callback evaluates it; bounds do not clip or project solver states.
+    pub fn try_set_state_bounds(
+        &mut self,
+        bounds: Option<IvpStateBounds>,
+    ) -> Result<(), Lsode2Error> {
+        if self.backend_prepared {
+            return Err(Lsode2Error::StateBoundsMustBeSetBeforePreparation);
+        }
+        if let Some(bounds) = &bounds {
+            bounds
+                .validate_dimension(self.config.y0.len())
+                .map_err(Lsode2Error::StateBoundsConfiguration)?;
+            if let Some(violation) = bounds.violation(self.config.t0, self.config.y0.as_slice()) {
+                return Err(Lsode2Error::StateBoundViolation(violation));
+            }
+        }
+        self.inner
+            .try_set_state_bounds(bounds.clone())
+            .map_err(Lsode2Error::Bridge)?;
+        self.state_bounds = bounds;
+        Ok(())
+    }
+
+    pub fn with_state_bounds(mut self, bounds: IvpStateBounds) -> Result<Self, Lsode2Error> {
+        self.try_set_state_bounds(Some(bounds))?;
+        Ok(self)
     }
 
     /// Replaces the structural problem configuration transactionally.
@@ -476,6 +751,24 @@ impl Lsode2Solver {
                 "restart state dimension differs from the prepared problem".to_string(),
             ));
         }
+        if let Some(bounds) = &self.state_bounds {
+            if let Some(violation) = bounds.violation(t0, y0.as_slice()) {
+                return Err(Lsode2Error::StateBoundViolation(violation));
+            }
+        }
+        if let Some(grid) = &self.sample_grid {
+            let (grid_start, grid_end) = grid.interval();
+            if (grid_start, grid_end) != (t0, t_bound) {
+                return Err(Lsode2Error::Sampling(
+                    Lsode2SamplingError::IntervalMismatch {
+                        configured_start: t0,
+                        configured_end: t_bound,
+                        grid_start,
+                        grid_end,
+                    },
+                ));
+            }
+        }
 
         // The LSODE facade may have prepared only its native callback layer.
         // The restart path delegates mutable integration state to the BDF
@@ -492,6 +785,7 @@ impl Lsode2Solver {
         self.native_override_status = None;
         self.native_integration_preview = None;
         self.native_integration_solve = None;
+        self.sampled_result = None;
         Ok(())
     }
 
@@ -552,7 +846,11 @@ impl Lsode2Solver {
                     .scoped_cold_stage(IvpColdStage::NativeCallbackPreparation);
                 self.native_callbacks =
                     Lsode2NativeStepEngine::prepare_callbacks_for_config(&self.config)
-                        .map_err(Lsode2Error::from)?;
+                        .map_err(Lsode2Error::from)?
+                        .map(|callbacks| match &self.state_bounds {
+                            Some(bounds) => callbacks.with_state_bounds(bounds.clone()),
+                            None => callbacks,
+                        });
             }
             if bridge_required_before_solve {
                 self.prepare_bridge()?;
@@ -619,6 +917,21 @@ impl Lsode2Solver {
         cancellation: Option<&CancellationToken>,
     ) -> Result<(), Lsode2Error> {
         let _logging_scope = SolverLogGuard::enter(self.logging_level);
+        self.sampled_result = None;
+        if let Some(events) = self.events.as_mut() {
+            events.reset_attempt();
+            let parameter_values = self
+                .config
+                .equation_parameter_values
+                .as_ref()
+                .map_or(&[][..], DVector::as_slice);
+            events
+                .set_parameters(parameter_values)
+                .map_err(Lsode2Error::EventEvaluation)?;
+        }
+        if let Some(callbacks) = &self.native_callbacks {
+            callbacks.clear_state_bound_violation();
+        }
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
             let route = match self.config.native_execution {
                 Lsode2NativeExecutionConfig::BridgeSolve
@@ -673,6 +986,8 @@ impl Lsode2Solver {
                             true,
                             None,
                             cancellation,
+                            true,
+                            self.sample_grid.clone(),
                         )?
                     } else {
                         let native_method = native_method_for_decision(&decision);
@@ -681,6 +996,8 @@ impl Lsode2Solver {
                             false,
                             Some(native_method),
                             cancellation,
+                            true,
+                            self.sample_grid.clone(),
                         )?
                     };
                 if let Some(solve_summary) = maybe_solve_summary {
@@ -696,10 +1013,48 @@ impl Lsode2Solver {
                         status_for_native_termination_kind(solve_summary.termination_kind)
                             .to_string(),
                     );
+                    if let (Some(times), Some(rows)) = (
+                        solve_summary.sampled_t_history.as_ref(),
+                        solve_summary.sampled_y_history.as_ref(),
+                    ) {
+                        let expected_values = times
+                            .len()
+                            .checked_mul(self.config.values.len())
+                            .ok_or_else(|| {
+                                Lsode2Error::Sampling(
+                                    Lsode2SamplingError::SampleBufferSizeOverflow {
+                                        times: times.len(),
+                                        variables: self.config.values.len(),
+                                    },
+                                )
+                            })?;
+                        if expected_values != rows.len() {
+                            return Err(Lsode2Error::Sampling(
+                                Lsode2SamplingError::InconsistentSampleBuffers {
+                                    times: times.len(),
+                                    expected_values,
+                                    actual_values: rows.len(),
+                                },
+                            ));
+                        }
+                        let values =
+                            DMatrix::from_row_slice(times.len(), self.config.values.len(), rows);
+                        self.sampled_result = Some((DVector::from_vec(times.clone()), values));
+                    }
                     self.native_integration_solve = Some(solve_summary);
                     self.native_statistics
                         .record_solve_duration(started.elapsed());
                     return Ok(());
+                }
+                if self.sample_grid.is_some() {
+                    return Err(Lsode2Error::Sampling(
+                        Lsode2SamplingError::UnsupportedExecutionRoute,
+                    ));
+                }
+                if self.events.is_some() {
+                    return Err(Lsode2Error::UnsupportedBackend(
+                        "LSODE2 native integration did not provide an event-capable route; bridge fallback is disabled when events are configured",
+                    ));
                 }
                 // Keep bridge path reachable as an explicit fallback when
                 // native faithful integration is unavailable for a given route.
@@ -730,6 +1085,8 @@ impl Lsode2Solver {
                     false,
                     Some(native_method),
                     cancellation,
+                    false,
+                    None,
                 )?;
                 self.native_integration_preview = preview.clone();
                 self.native_step_probe = preview
@@ -743,22 +1100,36 @@ impl Lsode2Solver {
         let _solve_scope = self.config.telemetry.scoped_warm_stage(IvpWarmStage::Solve);
         let bridge_accepted_before = self.native_statistics.bridge_accepted_steps;
         let bridge_solve_calls_before = self.native_statistics.bridge_solve_calls;
-        if let Some(cancellation) = cancellation {
-            if let Err(error) = self
+        let bridge_result = match cancellation {
+            Some(cancellation) => self
                 .inner
-                .try_solve_with_cancellation_token(cancellation.clone())
-            {
-                self.native_statistics
-                    .sync_from_bridge(&self.inner.get_statistics());
-                match error {
-                    BdfSolveError::Cancelled { snapshot } => {
-                        return Err(self.cancelled_from_bridge_snapshot(&snapshot));
-                    }
-                    other => return Err(Lsode2Error::Bridge(other)),
+                .try_solve_with_cancellation_token(cancellation.clone()),
+            None => self.inner.try_solve(),
+        };
+        if let Some(violation) = self
+            .native_callbacks
+            .as_ref()
+            .and_then(PreparedNativeCallbacks::take_state_bound_violation)
+        {
+            return Err(Lsode2Error::StateBoundViolation(violation));
+        }
+        if let Err(error) = bridge_result {
+            self.native_statistics
+                .sync_from_bridge(&self.inner.get_statistics());
+            match error {
+                BdfSolveError::Cancelled { snapshot } => {
+                    return Err(self.cancelled_from_bridge_snapshot(&snapshot));
                 }
+                BdfSolveError::Configuration(
+                    crate::numerical::BDF::BDF_solver::BdfConfigurationError::StateBoundViolation(
+                        violation,
+                    ),
+                )
+                | BdfSolveError::Step(
+                    crate::numerical::BDF::BDF_solver::BdfStepError::StateBoundViolation(violation),
+                ) => return Err(Lsode2Error::StateBoundViolation(violation)),
+                other => return Err(Lsode2Error::Bridge(other)),
             }
-        } else {
-            self.inner.main_loop();
         }
         self.native_statistics
             .record_solve_duration(started.elapsed());
@@ -853,6 +1224,15 @@ impl Lsode2Solver {
     /// Borrow the retained time-by-state result without cloning large arrays.
     pub fn get_result_ref(&self) -> (&DVector<f64>, &DMatrix<f64>) {
         self.result_ref()
+    }
+
+    /// Moves the current accepted trajectory out for an explicit transaction
+    /// commit, avoiding a second full trajectory allocation.
+    pub(crate) fn take_result(&mut self) -> (DVector<f64>, DMatrix<f64>) {
+        match self.native_override_result.take() {
+            Some(result) => result,
+            None => self.inner.take_result(),
+        }
     }
 
     fn result_ref(&self) -> (&DVector<f64>, &DMatrix<f64>) {
@@ -1069,6 +1449,8 @@ impl Lsode2Solver {
             record_decision,
             method_override,
             None,
+            false,
+            None,
         )
     }
 
@@ -1078,6 +1460,8 @@ impl Lsode2Solver {
         record_decision: bool,
         method_override: Option<Lsode2NativeStepMethod>,
         cancellation: Option<&CancellationToken>,
+        include_events: bool,
+        sample_grid: Option<SampleGrid>,
     ) -> Result<Option<Lsode2NativeIntegrationSummary>, Lsode2Error> {
         let lsoda_probe_flow_enabled = self.lsoda_probe_flow_enabled();
         let decision = if record_decision {
@@ -1090,6 +1474,9 @@ impl Lsode2Solver {
             self.native_statistics.record_algorithm_decision(&decision);
         }
         let method = method_override.unwrap_or_else(|| native_method_for_decision(&decision));
+        let events = include_events
+            .then_some(&mut self.events)
+            .and_then(Option::as_mut);
         let outcome = if lsoda_probe_flow_enabled
             && record_decision
             && method_override.is_none()
@@ -1144,24 +1531,28 @@ impl Lsode2Solver {
                 native_statistics.record_algorithm_decision(&decision);
                 decision.executed_family().map(native_method_for_family)
             };
-            run_native_integration_for_method_with_policy_and_optional_callbacks(
+            run_native_integration_for_method_with_policy_optional_callbacks_events_and_samples(
                 config,
                 limits,
                 method,
                 self.native_callbacks.as_ref(),
                 policy,
                 cancellation,
+                events,
+                sample_grid.as_ref(),
             )
             .map_err(Lsode2Error::from)?
         } else {
             let callbacks = self.native_callbacks.as_ref();
-            run_native_integration_for_method_with_policy_and_optional_callbacks(
+            run_native_integration_for_method_with_policy_optional_callbacks_events_and_samples(
                 &self.config,
                 limits,
                 method,
                 callbacks,
                 |_, _| None,
                 cancellation,
+                events,
+                sample_grid.as_ref(),
             )
             .map_err(Lsode2Error::from)?
         };
@@ -1178,6 +1569,12 @@ impl Lsode2Solver {
             }
         }
         merge_native_statistics(&mut self.native_statistics, &outcome.statistics);
+        if let Some(violation) = outcome.state_bound_violation {
+            return Err(Lsode2Error::StateBoundViolation(violation));
+        }
+        if let Some(error) = outcome.event_error {
+            return Err(Lsode2Error::EventScan(error));
+        }
         if let Some(partial) = outcome.cancelled_state {
             return Err(self.cancelled_from_native_partial(partial));
         }
@@ -1365,6 +1762,8 @@ impl Lsode2Solver {
             false,
             Some(probe_method),
             cancellation,
+            false,
+            None,
         )?;
         Ok(())
     }
@@ -1664,6 +2063,7 @@ fn status_for_native_termination_kind(kind: Lsode2NativeTerminationKind) -> &'st
         Lsode2NativeTerminationKind::ReachedTBound
         | Lsode2NativeTerminationKind::ReachedStopCondition
         | Lsode2NativeTerminationKind::ReachedTBoundAndStopCondition => "finished_native_faithful",
+        Lsode2NativeTerminationKind::ReachedTerminalEvent => "finished_native_terminal_event",
         Lsode2NativeTerminationKind::LimitsExhausted => "finished_native_faithful_partial",
     }
 }

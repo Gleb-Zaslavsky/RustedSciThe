@@ -868,12 +868,14 @@ pub enum BvpTaskError {
         source: BvpSolverResultFailure,
         report: BvpDampContinuationFailureReport,
     },
-    BvpSci(BvpSciNewError),
+    // These payloads can contain full snapshots; keep them off every nested Result stack frame.
+    BvpSci(Box<BvpSciNewError>),
     BvpSciWithTelemetry {
-        source: BvpSciNewError,
-        telemetry: Option<BvpSciTelemetrySnapshot>,
+        source: Box<BvpSciNewError>,
+        // Detailed snapshots are large and are only allocated on failure.
+        telemetry: Option<Box<BvpSciTelemetrySnapshot>>,
     },
-    CorrectionNewton(CorrectionNewtonSolverError),
+    CorrectionNewton(Box<CorrectionNewtonSolverError>),
     HybridSettings(HybridBvpSettingsError),
     InvalidConfiguration {
         field: String,
@@ -919,7 +921,14 @@ impl BvpTaskError {
             Self::Cancelled { .. } => "cancelled",
             Self::BvpSci(error) => bvp_sci_error_category(error),
             Self::BvpSciWithTelemetry { source, .. } => bvp_sci_error_category(source),
-            Self::CorrectionNewton(CorrectionNewtonSolverError::Cancelled { .. }) => "cancelled",
+            Self::CorrectionNewton(error)
+                if matches!(
+                    error.as_ref(),
+                    CorrectionNewtonSolverError::Cancelled { .. }
+                ) =>
+            {
+                "cancelled"
+            }
             Self::CorrectionNewton(_) => "solver",
             Self::HybridSettings(_) => "configuration",
             Self::BvpDamp(_)
@@ -1029,9 +1038,9 @@ impl std::error::Error for BvpTaskError {
         match self {
             Self::Io { source, .. } => Some(source),
             Self::Document(error) => Some(error),
-            Self::BvpSci(error) => Some(error),
-            Self::BvpSciWithTelemetry { source, .. } => Some(source),
-            Self::CorrectionNewton(error) => Some(error),
+            Self::BvpSci(error) => Some(error.as_ref()),
+            Self::BvpSciWithTelemetry { source, .. } => Some(source.as_ref()),
+            Self::CorrectionNewton(error) => Some(error.as_ref()),
             Self::HybridSettings(error) => Some(error),
             Self::BvpDamp(error) => Some(error),
             Self::BvpDampWithTelemetry { source, .. } => Some(source),
@@ -1042,6 +1051,18 @@ impl std::error::Error for BvpTaskError {
             Self::SolverResult(error) => Some(error),
             _ => None,
         }
+    }
+}
+
+impl From<BvpSciNewError> for BvpTaskError {
+    fn from(error: BvpSciNewError) -> Self {
+        Self::BvpSci(Box::new(error))
+    }
+}
+
+impl From<CorrectionNewtonSolverError> for BvpTaskError {
+    fn from(error: CorrectionNewtonSolverError) -> Self {
+        Self::CorrectionNewton(Box::new(error))
     }
 }
 
@@ -2814,13 +2835,13 @@ fn run_bvp_sci_task(
             None => solver.solve(),
         }
         .map_err(|source| BvpTaskError::BvpSciWithTelemetry {
-            source,
+            source: Box::new(source),
             telemetry: (segment_spec
                 .solver_options
                 .telemetry
                 .unwrap_or(BvpSciTelemetryMode::Off)
                 != BvpSciTelemetryMode::Off)
-                .then(|| solver.plan().telemetry_snapshot()),
+                .then(|| Box::new(solver.plan().telemetry_snapshot())),
         })?;
         runtime_telemetry.record(&solver.plan().telemetry_snapshot());
         let plan = segment_spec.postprocessing.to_plan("bvp_result.csv");
@@ -2909,7 +2930,7 @@ fn run_bvp_sci_reused_continuation(
                 .clone_from(&parameters);
             solver
                 .set_parameter_guess(parameters)
-                .map_err(BvpTaskError::BvpSci)?;
+                .map_err(BvpTaskError::from)?;
         }
 
         if continuation_needs_restart(continuation, index) {
@@ -2917,7 +2938,7 @@ fn run_bvp_sci_reused_continuation(
             let initial_state = bvp_segment_initial_state(&spec, continuation, index, mesh.len());
             solver
                 .restart(mesh, initial_state)
-                .map_err(BvpTaskError::BvpSci)?;
+                .map_err(BvpTaskError::from)?;
         }
 
         let solution = match cancellation {
@@ -2925,13 +2946,13 @@ fn run_bvp_sci_reused_continuation(
             None => solver.solve(),
         }
         .map_err(|source| BvpTaskError::BvpSciWithTelemetry {
-            source,
+            source: Box::new(source),
             telemetry: (spec
                 .solver_options
                 .telemetry
                 .unwrap_or(BvpSciTelemetryMode::Off)
                 != BvpSciTelemetryMode::Off)
-                .then(|| solver.plan().telemetry_snapshot()),
+                .then(|| Box::new(solver.plan().telemetry_snapshot())),
         })?;
         let plan = spec.postprocessing.to_plan("bvp_result.csv");
         if !plan.actions.is_empty() {
@@ -3282,7 +3303,7 @@ fn build_bvp_sci_solver_with_parameter_targets(
         );
     if let Some(matrix) = &spec.solver_options.singular_term_matrix {
         let singular =
-            BvpSciSingularTerm::new(dimension, matrix.clone()).map_err(BvpTaskError::BvpSci)?;
+            BvpSciSingularTerm::new(dimension, matrix.clone()).map_err(BvpTaskError::from)?;
         builder = builder.with_singular_term(singular);
     }
     builder
@@ -3313,7 +3334,7 @@ fn build_bvp_sci_solver_with_parameter_targets(
             Ok(())
         })
         .build()
-        .map_err(BvpTaskError::BvpSci)
+        .map_err(BvpTaskError::from)
 }
 
 fn sci_boundary_conditions(

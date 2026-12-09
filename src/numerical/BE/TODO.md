@@ -1,5 +1,55 @@
 # Backward Euler: Audit and Refactoring Plan
 
+## Uniform/Explicit Output Sampling (implemented)
+
+- [x] Add standalone Rust `BE::sample_on_grid(&SampleGrid)` over the already
+  retained accepted trajectory. It performs explicit piecewise-linear
+  postprocessing and does not change the integration schedule or callback
+  counts.
+- [x] Add Python `BackwardEulerSolution.resample_uniform(count)` and
+  `resample_at(times)` returning owned arrays over the trajectory interval
+  actually reached. Typed grid validation rejects extrapolation and malformed
+  requests.
+- [x] Add Rust and Python regressions for interpolation values, shape,
+  invalid requests and unchanged solve telemetry; the BE Debug module passed
+  `66 passed; 0 failed; 0 ignored`.
+- [x] Document the lower-order piecewise-linear contract in Rust and Python
+  guides. This BE post-solve route intentionally requires the retained
+  trajectory; no hidden dense history or extra callback work is introduced.
+
+## IVP Events and Transactional Segments (implemented, 2026-12-08)
+
+Follow the [shared contract and acceptance fixtures](../StiffAPI/TODO.md#kithe-ivp-events-hard-bounds-and-transactional-segments-implemented-2026-12-08).
+- [x] Add opt-in hard bounds before RHS/Jacobian callbacks for the initial
+  state, both Newton time levels, heuristic probes and every FD perturbation.
+  Fixed-step, heuristic-FD and initial-state counting-callback regressions pass;
+  out-of-bounds trial states return typed errors without projection.
+- [x] Preserve the legacy sampled stop condition and add separate opt-in event
+  localization using piecewise-linear interpolation between accepted BE nodes.
+  Regression tests verify localized terminal state, trajectory truncation,
+  repeated-solve history reset, and unchanged no-event status. Newton trial
+  iterates are excluded. Event evaluator is explicitly ExprLambdify; it does
+  not inherit the RHS frontend/AOT backend. Coincident hits are retained in
+  integration order and BE publishes the earliest terminal state; an end-to-end
+  near-coincident multiple-terminal regression covers this contract.
+- [x] Add `StiffSegmentSession` as an additive owner for transactional BE
+  segments. The session retains committed output and parameter values across
+  pre-cancel, native domain failure and retry; cancellation is checked before
+  candidate binding, and partial accepted output is diagnostic-only. Legacy BE
+  cancellation and rebind behavior remain unchanged.
+- [x] Expose BE bounds through `StiffAPI::prepare_with_state_bounds` and the
+  Python StiffAPI/direct BE bindings. The current cross-route facade coverage
+  is tested; the legacy `ODE_api2` wrapper remains a separate unimplemented
+  surface and must not be implied by StiffAPI support.
+- [x] Forward symbolic BE events through StiffAPI and Python. BDF/LSODE2 now
+  have their own accepted-trajectory event routes and explicit terminal-history
+  policies; unsupported route combinations remain typed errors.
+- [x] Align event/cancellation ordering with Radau: poll at the post-accepted-
+  step safe boundary before scanning that accepted segment. If cancellation is
+  observed there, retain the accepted endpoint as diagnostic state and do not
+  publish an event from the same segment. A deterministic StiffAPI regression
+  covers the terminal-event tie; the BE suite passes 65/65 in Debug.
+
 ## StiffAPI Attempt Diagnostics
 
 - [x] Correlate opt-in StiffAPI attempt reports with a unique `solve_id`; failed retries expose

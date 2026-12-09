@@ -2019,6 +2019,106 @@ fn lsode2_default_native_execution_prefers_faithful_bdf_solve() {
 }
 
 #[test]
+fn lsode2_state_bounds_reject_an_invalid_initial_state_before_preparation() {
+    let mut solver =
+        Lsode2Solver::new(exponential_decay_config()).expect("LSODE2 config should build");
+    let bounds = crate::numerical::ivp_constraints::IvpStateBounds::try_new(
+        vec![Some(0.0)],
+        vec![Some(0.5)],
+    )
+    .expect("bounds should be valid");
+
+    let error = solver
+        .try_set_state_bounds(Some(bounds))
+        .expect_err("initial state above the upper bound must be rejected");
+    assert!(matches!(
+        error,
+        super::solver::Lsode2Error::StateBoundViolation(violation)
+            if violation.component() == 0 && violation.value() == 1.0
+    ));
+    assert!(!solver.is_prepared());
+}
+
+#[test]
+fn lsode2_state_bounds_cannot_change_after_preparation() {
+    let mut solver =
+        Lsode2Solver::new(exponential_decay_config()).expect("LSODE2 config should build");
+    solver.prepare().expect("LSODE2 prepare should succeed");
+    let bounds = crate::numerical::ivp_constraints::IvpStateBounds::try_new(
+        vec![Some(0.0)],
+        vec![Some(2.0)],
+    )
+    .expect("bounds should be valid");
+
+    assert!(matches!(
+        solver.try_set_state_bounds(Some(bounds)),
+        Err(super::solver::Lsode2Error::StateBoundsMustBeSetBeforePreparation)
+    ));
+}
+
+fn bounded_growth_config(native: bool) -> Lsode2ProblemConfig {
+    let mut config = Lsode2ProblemConfig::new(
+        vec![Expr::parse_expression("1")],
+        vec!["y".to_string()],
+        "t".to_string(),
+        0.0,
+        DVector::from_vec(vec![0.0]),
+        1.0,
+        0.25,
+        1e-6,
+        1e-8,
+    );
+    if native {
+        config = config
+            .with_native_sparse_faer_backend()
+            .with_faithful_bdf_solve(128, 128);
+    } else {
+        config.native_execution = Lsode2NativeExecutionConfig::BridgeSolve;
+    }
+    config
+}
+
+fn bounded_growth_solver(native: bool) -> Lsode2Solver {
+    let upper_bound = if native { 1e-5 } else { 0.1 };
+    Lsode2Solver::new(bounded_growth_config(native))
+        .expect("LSODE2 config should build")
+        .with_state_bounds(
+            crate::numerical::ivp_constraints::IvpStateBounds::try_new(
+                vec![Some(-1.0)],
+                vec![Some(upper_bound)],
+            )
+            .expect("bounds should be valid"),
+        )
+        .expect("bounds should apply")
+}
+
+#[test]
+fn lsode2_native_state_bounds_return_typed_failure_for_a_trial_state() {
+    let mut solver = bounded_growth_solver(true);
+    let error = solver
+        .solve()
+        .expect_err("native trial state beyond the upper bound must fail");
+    assert!(matches!(
+        error,
+        super::solver::Lsode2Error::StateBoundViolation(violation)
+            if violation.component() == 0 && violation.upper() == Some(1e-5)
+    ));
+}
+
+#[test]
+fn lsode2_bridge_state_bounds_return_typed_failure_for_a_trial_state() {
+    let mut solver = bounded_growth_solver(false);
+    let error = solver
+        .solve()
+        .expect_err("BDF bridge trial state beyond the upper bound must fail");
+    assert!(matches!(
+        error,
+        super::solver::Lsode2Error::StateBoundViolation(violation)
+            if violation.component() == 0 && violation.upper() == Some(0.1)
+    ));
+}
+
+#[test]
 fn lsode2_solve_can_use_configured_faithful_native_solve() {
     let mut solver = Lsode2Solver::new(
         exponential_decay_config()
@@ -2075,6 +2175,110 @@ fn lsode2_solve_can_use_configured_faithful_native_solve() {
     assert_eq!(summary.native_statistics.bridge_bdf_nlu_total, 0);
     assert_eq!(summary.native_statistics.bridge_prepare_calls, 0);
     assert_eq!(summary.native_statistics.bridge_solve_calls, 0);
+}
+
+#[test]
+fn lsode2_native_sampling_uses_nordsieck_and_preserves_native_trajectory() {
+    let grid =
+        crate::numerical::interpolation::trajectory_sampling::SampleGrid::uniform(0.0, 1.0, 51)
+            .unwrap();
+    for controller in [
+        Lsode2ControllerConfig::bdf_only(),
+        Lsode2ControllerConfig::adams_only(),
+    ] {
+        let make_solver = || {
+            Lsode2Solver::new(
+                exponential_decay_config()
+                    .with_faithful_bdf_solve(4096, 4096)
+                    .with_controller(controller),
+            )
+            .unwrap()
+        };
+        let mut baseline = make_solver();
+        baseline.solve().unwrap();
+        let mut sampled = make_solver().with_sample_grid(grid.clone()).unwrap();
+        sampled.solve().unwrap();
+
+        let (baseline_t, baseline_y) = baseline.get_result_ref();
+        let (native_t, native_y) = sampled.get_result_ref();
+        assert_eq!(native_t, baseline_t);
+        assert_eq!(native_y, baseline_y);
+        assert_eq!(
+            sampled.native_statistics().native_residual_calls,
+            baseline.native_statistics().native_residual_calls
+        );
+        assert_eq!(
+            sampled.native_statistics().native_jacobian_calls,
+            baseline.native_statistics().native_jacobian_calls
+        );
+
+        let (sample_t, sample_y) = sampled.sampled_result_ref().unwrap();
+        assert_eq!(sample_t.as_slice(), grid.times());
+        assert_eq!(sample_y.shape(), (grid.len(), 1));
+        for (&time, state) in sample_t.iter().zip(sample_y.column(0).iter()) {
+            assert!((*state - (-time).exp()).abs() < 3e-6, "t={time}, y={state}");
+        }
+    }
+}
+
+#[test]
+fn lsode2_native_sampling_truncates_at_terminal_event_and_rejects_bridge_route() {
+    use crate::numerical::LSODE2::solver::Lsode2SamplingError;
+    use crate::numerical::interpolation::trajectory_sampling::SampleGrid;
+    use crate::numerical::ivp_events::{IvpEventDefinition, IvpEventDirection, IvpEventOptions};
+
+    let grid = SampleGrid::uniform(0.0, 2.0, 41).unwrap();
+    let config = Lsode2ProblemConfig::new(
+        vec![Expr::parse_expression("-y")],
+        vec!["y".to_string()],
+        "t".to_string(),
+        0.0,
+        DVector::from_element(1, 1.0),
+        2.0,
+        0.02,
+        1e-8,
+        1e-10,
+    )
+    .with_faithful_bdf_solve(4096, 4096);
+    let mut solver = Lsode2Solver::new(config)
+        .unwrap()
+        .with_sample_grid(grid)
+        .unwrap();
+    solver
+        .try_set_events(
+            vec![IvpEventDefinition::new(
+                "half-life",
+                Expr::parse_expression("y - 0.5"),
+                IvpEventDirection::Falling,
+                true,
+            )],
+            IvpEventOptions::try_new(1.0e-9, 64, 16).unwrap(),
+        )
+        .unwrap();
+    solver.solve().unwrap();
+    let event_time = solver.native_integration_solve().unwrap().event_occurrences[0].time;
+    let (times, states) = solver.sampled_result_ref().unwrap();
+    assert!(times.iter().all(|time| *time <= event_time));
+    assert_eq!(times.len(), states.nrows());
+    assert!(times.len() < 41);
+
+    let bridge = Lsode2ProblemConfig::new(
+        vec![Expr::parse_expression("-y")],
+        vec!["y".to_string()],
+        "t".to_string(),
+        0.0,
+        DVector::from_element(1, 1.0),
+        1.0,
+        0.02,
+        1e-6,
+        1e-8,
+    )
+    .with_native_execution(Lsode2NativeExecutionConfig::bridge_solve());
+    let mut bridge = Lsode2Solver::new(bridge).unwrap();
+    assert!(matches!(
+        bridge.try_set_sample_grid(SampleGrid::uniform(0.0, 1.0, 3).unwrap()),
+        Err(Lsode2SamplingError::UnsupportedExecutionRoute)
+    ));
 }
 
 #[test]
@@ -3224,6 +3428,53 @@ fn lsode2_automatic_native_stiff_relaxation_can_force_real_bdf_switch() {
         summary.native_statistics.executed_bdf_count > 0,
         "stiff-relaxation should execute BDF steps when BDF is preferred"
     );
+}
+
+#[test]
+fn lsode2_automatic_controller_switches_before_terminal_event_root() {
+    use crate::numerical::ivp_events::{IvpEventDefinition, IvpEventDirection, IvpEventOptions};
+
+    let mut config = stiff_relaxation_config();
+    config.y0[0] = 1.1;
+    let mut solver = Lsode2Solver::new(
+        config
+            .with_controller(
+                Lsode2ControllerConfig::automatic_adams_bdf()
+                    .with_method_switch_probe_steps(1)
+                    .with_convergence_failure_threshold(1)
+                    .with_rejection_threshold(1),
+            )
+            .with_faithful_bdf_solve(65_536, 65_536)
+            .with_native_execution(Lsode2NativeExecutionConfig::native_solve(200_000, 200_000)),
+    )
+    .expect("automatic native event config should build");
+    solver
+        .try_set_events(
+            vec![IvpEventDefinition::new(
+                "relaxation_level",
+                Expr::parse_expression("y-0.8"),
+                IvpEventDirection::Falling,
+                true,
+            )],
+            IvpEventOptions::try_new(1e-9, 64, 4).unwrap(),
+        )
+        .expect("native event should prepare");
+
+    let summary = solver
+        .solve_with_summary()
+        .expect("automatic native integration should reach the event");
+    assert_eq!(summary.status, "finished_native_terminal_event");
+    assert!(summary.native_statistics.executed_bdf_count > 0);
+    let event = solver
+        .event_occurrences()
+        .and_then(|events| events.first())
+        .expect("terminal event should be reported");
+    assert_eq!(event.id, "relaxation_level");
+    assert!(
+        event.time > 0.1,
+        "event should occur after controller warmup"
+    );
+    assert!((event.state[0] - 0.8).abs() <= 2e-8);
 }
 
 #[test]

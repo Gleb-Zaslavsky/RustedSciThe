@@ -172,7 +172,7 @@
     },
     "ivpResult": {
       "type": "object",
-      "required": ["solver", "solver_status", "sample_count", "state_count", "numeric_value_count", "non_finite_values_encoded_as_null", "data", "data_omitted", "omission_reason", "continuation"],
+      "required": ["solver", "solver_status", "sample_count", "state_count", "numeric_value_count", "non_finite_values_encoded_as_null", "data", "data_omitted", "omission_reason", "continuation", "event_occurrences"],
       "properties": {
         "solver": { "type": "string" },
         "solver_status": { "type": ["string", "null"] },
@@ -200,8 +200,47 @@
             { "$ref": "#/$defs/ivpContinuation" },
             { "type": "null" }
           ]
+        },
+        "event_occurrences": {
+          "oneOf": [
+            { "$ref": "#/$defs/ivpEventOccurrences" },
+            { "type": "null" }
+          ]
         }
       }
+    },
+    "ivpEventOccurrences": {
+      "type": "object",
+      "required": ["occurrence_count", "occurrences", "occurrences_omitted", "state_value_limit"],
+      "properties": {
+        "occurrence_count": { "type": "integer", "minimum": 0 },
+        "occurrences": {
+          "type": "array",
+          "maxItems": 64,
+          "items": { "$ref": "#/$defs/ivpEventOccurrence" }
+        },
+        "occurrences_omitted": { "type": "integer", "minimum": 0 },
+        "state_value_limit": { "const": 4096 }
+      },
+      "additionalProperties": false
+    },
+    "ivpEventOccurrence": {
+      "type": "object",
+      "required": ["id", "time", "terminal", "state_count", "state", "state_omitted"],
+      "properties": {
+        "id": { "type": "string" },
+        "time": { "$ref": "#/$defs/finiteOrNull" },
+        "terminal": { "type": "boolean" },
+        "state_count": { "type": "integer", "minimum": 0 },
+        "state": {
+          "oneOf": [
+            { "$ref": "#/$defs/numberArray" },
+            { "type": "null" }
+          ]
+        },
+        "state_omitted": { "type": "boolean" }
+      },
+      "additionalProperties": false
     },
     "ivpContinuation": {
       "type": "object",

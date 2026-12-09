@@ -833,7 +833,11 @@ fn difficult_seed_reaction_diffusion_converges_on_sparse_and_banded_meshes() {
 fn aot_frontends_match_lambdify_across_linear_layouts() {
     let root = std::env::var_os("BVP_CORRECTION_NEWTON_AOT_OUTPUT")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join("rst-cn-aot"));
+        .or_else(|| std::env::var_os("RST_AOT_TEST_ROOT").map(std::path::PathBuf::from))
+        .unwrap_or_else(|| {
+            let drive = std::env::var_os("SystemDrive").unwrap_or_else(|| "C:".into());
+            std::path::PathBuf::from(drive).join("_rst-cn-aot")
+        });
     for frontend in [
         CorrectionNewtonSymbolicFrontend::ExprLegacy,
         CorrectionNewtonSymbolicFrontend::AtomView,
@@ -1329,7 +1333,11 @@ fn aot_compiler_and_profile_matrix_matches_lambdify() {
 
     let output_root = std::env::var_os("BVP_CORRECTION_NEWTON_AOT_OUTPUT")
         .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join("rst-cn-aot"));
+        .or_else(|| std::env::var_os("RST_AOT_TEST_ROOT").map(PathBuf::from))
+        .unwrap_or_else(|| {
+            let drive = std::env::var_os("SystemDrive").unwrap_or_else(|| "C:".into());
+            PathBuf::from(drive).join("_rst-cn-aot")
+        });
     let presets = [
         AotBuildPreset::Production,
         AotBuildPreset::FastBuild,

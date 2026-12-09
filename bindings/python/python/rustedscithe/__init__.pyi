@@ -4,7 +4,12 @@ from ._native import *
 from ._native import StiffPreset as StiffPreset
 from ._native import StiffSolverRequest as StiffSolverRequest
 from ._native import PreparedStiffSolver as PreparedStiffSolver
+from ._native import StiffSegmentSession as StiffSegmentSession
 from ._native import StiffPostprocessPlan as StiffPostprocessPlan
+from ._native import IvpEvent as IvpEvent
+from ._native import IvpEventOptions as IvpEventOptions
+from ._native import IvpEventOccurrence as IvpEventOccurrence
+from ._native import CancellationToken as CancellationToken
 from ._native import BvpSolverRequest as BvpSolverRequest
 from ._native import PreparedBvpSolver as PreparedBvpSolver
 from ._native import BvpApiSolution as BvpApiSolution
@@ -54,7 +59,7 @@ __all__ = [
     "GavinFittingSolution", "VarProSolver", "VarProSolution", "UniversalFitting",
     "UniversalFittingSolution", "SymbolicFrontend",
     "ExecutionRoute", "MatrixLayout", "ExecutionPolicy", "TelemetryMode",
-    "SolverOptions", "SolverCapabilities", "StiffPreset", "StiffSolverRequest", "PreparedStiffSolver", "StiffPostprocessPlan", "TaskDocument", "IvpTaskResult",
+    "SolverOptions", "SolverCapabilities", "StiffPreset", "StiffSolverRequest", "PreparedStiffSolver", "StiffSegmentSession", "StiffPostprocessPlan", "IvpEvent", "IvpEventOptions", "IvpEventOccurrence", "CancellationToken", "TaskDocument", "IvpTaskResult",
     "BvpTaskResult", "NonlinearTaskResult", "ShootingBvpSolver", "ShootingBvpSolution", "parse_expr", "symbol", "symbols", "indexed_symbols", "constant", "capabilities",
     "RustedSciTheError", "InvalidExpressionError", "UnsupportedOptionError",
     "UnsupportedSymbolicOperationError",

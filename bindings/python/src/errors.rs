@@ -105,6 +105,11 @@ native_error_kinds!(rustedscithe_core::numerical::BDF::BDF_api::BdfSolveError {
     rustedscithe_core::numerical::BDF::BDF_api::BdfSolveError::InvalidContinuationBound => "InvalidContinuationBound",
     rustedscithe_core::numerical::BDF::BDF_api::BdfSolveError::ContinuationRequiresPreparedBackend => "ContinuationRequiresPreparedBackend",
     rustedscithe_core::numerical::BDF::BDF_api::BdfSolveError::Cancelled { .. } => "Cancelled",
+    rustedscithe_core::numerical::BDF::BDF_api::BdfSolveError::EventConfiguration(_) => "EventConfiguration",
+    rustedscithe_core::numerical::BDF::BDF_api::BdfSolveError::EventEvaluation(_) => "EventEvaluation",
+    rustedscithe_core::numerical::BDF::BDF_api::BdfSolveError::EventScan(_) => "EventScan",
+    rustedscithe_core::numerical::BDF::BDF_api::BdfSolveError::Sampling(_) => "Sampling",
+    rustedscithe_core::numerical::BDF::BDF_api::BdfSolveError::TerminalEventRequiresFreshRestart => "TerminalEventRequiresFreshRestart",
 });
 
 native_error_kinds!(rustedscithe_core::somelinalg::banded::BandedError {
@@ -136,12 +141,18 @@ native_error_kinds!(rustedscithe_core::somelinalg::banded::TridiagonalPpError {
 
 native_error_kinds!(rustedscithe_core::numerical::BE::BeError {
     rustedscithe_core::numerical::BE::BeError::InvalidConfiguration(_) => "InvalidConfiguration",
+    rustedscithe_core::numerical::BE::BeError::StateBoundsConfiguration(_) => "StateBoundsConfiguration",
+    rustedscithe_core::numerical::BE::BeError::StateBoundViolation(_) => "StateBoundViolation",
     rustedscithe_core::numerical::BE::BeError::Backend(_) => "Backend",
     rustedscithe_core::numerical::BE::BeError::GeneratedBackend(_) => "GeneratedBackend",
     rustedscithe_core::numerical::BE::BeError::Newton(_) => "Newton",
     rustedscithe_core::numerical::BE::BeError::StepUnderflow { .. } => "StepUnderflow",
     rustedscithe_core::numerical::BE::BeError::StepLimit { .. } => "StepLimit",
     rustedscithe_core::numerical::BE::BeError::Cancelled { .. } => "Cancelled",
+    rustedscithe_core::numerical::BE::BeError::EventConfiguration(_) => "EventConfiguration",
+    rustedscithe_core::numerical::BE::BeError::EventEvaluation(_) => "EventEvaluation",
+    rustedscithe_core::numerical::BE::BeError::EventScan(_) => "EventScan",
+    rustedscithe_core::numerical::BE::BeError::Sampling(_) => "Sampling",
 });
 
 native_error_kinds!(rustedscithe_core::numerical::LSODE2::solver::Lsode2Error {
@@ -150,6 +161,13 @@ native_error_kinds!(rustedscithe_core::numerical::LSODE2::solver::Lsode2Error {
     rustedscithe_core::numerical::LSODE2::solver::Lsode2Error::GeneratedBackend(_) => "GeneratedBackend",
     rustedscithe_core::numerical::LSODE2::solver::Lsode2Error::NativeStep(_) => "NativeStep",
     rustedscithe_core::numerical::LSODE2::solver::Lsode2Error::Bridge(_) => "Bridge",
+    rustedscithe_core::numerical::LSODE2::solver::Lsode2Error::StateBoundsConfiguration(_) => "StateBoundsConfiguration",
+    rustedscithe_core::numerical::LSODE2::solver::Lsode2Error::StateBoundsMustBeSetBeforePreparation => "StateBoundsMustBeSetBeforePreparation",
+    rustedscithe_core::numerical::LSODE2::solver::Lsode2Error::StateBoundViolation(_) => "StateBoundViolation",
+    rustedscithe_core::numerical::LSODE2::solver::Lsode2Error::EventConfiguration(_) => "EventConfiguration",
+    rustedscithe_core::numerical::LSODE2::solver::Lsode2Error::EventEvaluation(_) => "EventEvaluation",
+    rustedscithe_core::numerical::LSODE2::solver::Lsode2Error::EventScan(_) => "EventScan",
+    rustedscithe_core::numerical::LSODE2::solver::Lsode2Error::Sampling(_) => "Sampling",
     rustedscithe_core::numerical::LSODE2::solver::Lsode2Error::Cancelled { .. } => "Cancelled",
 });
 
@@ -373,6 +391,7 @@ native_error_kinds!(rustedscithe_core::numerical::BVP_CorrectionNewton::Correcti
 
 native_error_kinds!(rustedscithe_core::numerical::Radau::api::RadauErrorKind {
     rustedscithe_core::numerical::Radau::api::RadauErrorKind::Configuration => "Configuration",
+    rustedscithe_core::numerical::Radau::api::RadauErrorKind::StateBounds => "StateBounds",
     rustedscithe_core::numerical::Radau::api::RadauErrorKind::SymbolicSubstitution => "SymbolicSubstitution",
     rustedscithe_core::numerical::Radau::api::RadauErrorKind::Cancelled => "Cancelled",
     rustedscithe_core::numerical::Radau::api::RadauErrorKind::Unsupported => "Unsupported",
@@ -387,6 +406,7 @@ native_error_kinds!(rustedscithe_core::numerical::Radau::api::RadauErrorKind {
     rustedscithe_core::numerical::Radau::api::RadauErrorKind::StepControl => "StepControl",
     rustedscithe_core::numerical::Radau::api::RadauErrorKind::LinearSolve => "LinearSolve",
     rustedscithe_core::numerical::Radau::api::RadauErrorKind::Output => "Output",
+    rustedscithe_core::numerical::Radau::api::RadauErrorKind::Event => "Event",
 });
 
 native_error_kinds!(rustedscithe_core::numerical::ShootingBVP::Shooting_simple::ShootingBvpError {
@@ -521,6 +541,13 @@ impl CallbackFailureState {
         if let Ok(mut slot) = self.0.lock() {
             slot.take();
         }
+    }
+
+    pub(crate) fn message(&self) -> Option<String> {
+        self.0
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|record| record.message.clone()))
     }
 
     pub(crate) fn take_pyerr(&self, stage: &str, solver: &str, route: &str) -> Option<PyErr> {

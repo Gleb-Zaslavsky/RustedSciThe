@@ -44,6 +44,37 @@ solvers poll only at their documented safe checkpoints. The report distinguishes
 successful. Diagnostic state is copied after a failure/cancellation, never on
 each integration step.
 
+For Radau and Backward Euler with events configured, cancellation is checked at
+the post-accepted-step safe checkpoint before scanning that step for events. If
+the request is observed there, the attempt reports cancellation and the accepted
+endpoint as diagnostic state; an event inside that step is not published. A
+terminal event is reported only when cancellation was not observed at that
+checkpoint.
+
+## Hard State Bounds
+
+All four production routes accept the same per-component hard bounds through
+`StiffSolverRequest::prepare_with_state_bounds`. Bounds are installed before
+the first numerical solve; the ordinary `prepare` path remains unchanged.
+`None` on either side means that side is unbounded. Out-of-range initial,
+trial, finite-difference or accepted states are rejected with native typed
+errors; the facade never clips or projects a state.
+
+```rust,ignore
+use RustedSciThe::numerical::StiffAPI::{IvpStateBounds, StiffSolverRequest};
+
+let bounds = IvpStateBounds::try_new(
+    vec![Some(0.0)],
+    vec![Some(1.0)],
+)?;
+let prepared = request.prepare_with_state_bounds(None, bounds)?;
+```
+
+The Python `StiffSolverRequest.prepare` exposes the same policy with optional
+`lower_bounds` and `upper_bounds` lists. Entries may be `None` for unbounded
+components. If every entry is `None`, the facade treats bounds as disabled so
+the solver does not pay for no-op state checks.
+
 ## Select a Route and Solve
 
 `StiffSolverRequest` stores a typed configuration for the selected solver. An
@@ -152,6 +183,18 @@ number of Radau parameter values must match the declarations in
 See `examples/stiff_api_initial_state_rebind.rs` for a complete Rust example
 that changes only `y0` through the common facade.
 
+## Output Sampling
+
+Output sampling remains solver-native rather than a flattened StiffAPI result
+type. Configure BDF and native LSODE2 with a shared `SampleGrid` before
+preparation; Radau accepts its native sampled output policy and evaluates
+through collocation dense output. Backward Euler can explicitly resample its
+retained accepted trajectory with piecewise-linear interpolation. Early stops
+return only requested points reached by the solve; no route extrapolates or
+changes its accepted-step trajectory to hit the output grid. Sampling does not
+invoke additional RHS or Jacobian callbacks. See each solver guide for its
+native setup and accessors.
+
 ## Results and Errors
 
 `StiffSolveOutcome` preserves native result ownership:
@@ -220,3 +263,76 @@ implicit and are not forced into an artificial common API. Use the native
 accessor for operations whose contracts differ across solver families. The
 [contract audit](CONTRACT_AUDIT.md) records detailed route/default/error
 differences.
+
+## Localized Events (Pilot)
+
+The Rust facade currently forwards prepared scalar events for Radau and
+Backward Euler. Configure them on `PreparedStiffSolver` with
+`try_set_events(definitions, options)` and remove them with `clear_events()`.
+Read recorded hits through `event_occurrences()` after the solve.
+For an opt-in attempt snapshot with the bounded event list tied to the same
+`solve_id`, use `try_solve_with_events_report(cancellation)`.
+Event expressions use the declared time, state and parameter names and are
+evaluated through the reported `ExprLambdify` event backend, independently of
+the RHS frontend or AOT callback route. Detection uses accepted-step endpoint
+brackets; Radau localizes on collocation dense output, Backward Euler on its
+accepted-step linear segment, and native LSODE2 on the accepted Nordsieck
+polynomial. Tangencies and multiple roots without a sign change are not
+guaranteed to be detected. Crossings are reported in integration order. If the
+earliest terminal root has other event roots within the configured
+time tolerance, all of those coincident events are reported, with exact ties
+retaining declaration order. The returned terminal state is the state at the
+earliest terminal root in integration order.
+
+BDF, Radau, Backward Euler and native LSODE2 support localized events. BDF and
+LSODE2 use accepted-step Nordsieck interpolants; LSODE2 bridge/probe routes
+reject event setup. On terminal detection BDF returns a trajectory truncated
+at the root with status `stopped_by_event`, while its internal multistep history
+has advanced to the full accepted endpoint. Continuing that hidden history is
+rejected; start a fresh segment from the reported event time/state. Reuse the
+prepared symbolic route with
+`try_solve_with_parameter_values_in_interval_and_events_report(...)`, passing
+the event time/state and next parameter vector. This resets native integration
+history without rebuilding symbolic callbacks. The explicit two-segment pattern
+is covered through StiffAPI for all four routes. LSODE2 uses status
+`finished_native_terminal_event` and has the same fresh-restart requirement.
+Event-aware Radau ordinary solves, parameter rebinds and cancellation reports
+are routed through the same prepared monitor; Backward Euler uses its native
+event path.
+For Radau, `try_solve_with_parameter_values_in_interval_and_events_report(...)`
+ties the bounded occurrence copy to the attempt `solve_id`; the candidate
+interval and facade bindings are retained only when the segment succeeds.
+Python exposes event setup and occurrences through StiffAPI for BDF, Radau,
+Backward Euler and the native LSODE2 route, plus direct symbolic Radau/Backward
+Euler. A general atomic multi-route segment lifecycle is available through
+`StiffSegmentSession` (see below).
+
+## Transactional Segments
+
+Use `StiffSegmentSession` when a failed candidate must not replace the last
+published trajectory or parameter binding. The session owns the prepared
+solver so calls cannot bypass its commit boundary:
+
+```rust,ignore
+let mut session = StiffSegmentSession::new(prepared, t0, y0, initial_parameters)?;
+session.try_set_events(event_definitions, event_options)?;
+let attempt = session.try_advance(t_bound, candidate_parameters, Some(token));
+if attempt.result.is_ok() {
+    let published = session.last_committed_solution().unwrap();
+}
+let retry = session.retry_committed(next_bound, None);
+```
+
+Each advance starts from the committed endpoint and receives a complete
+parameter vector. Success atomically publishes trajectory, binding and event
+occurrences. Failure/cancellation leaves them intact and keeps typed attempt
+telemetry/error plus any partial trajectory in a diagnostic-only report. A
+successful report has the typed `termination` reason `TimeBoundReached` or
+`TerminalEvent`; failed/cancelled reports have no termination reason. A
+pre-requested token is handled before applying candidate state.
+`retry_committed` restarts from the published endpoint with the committed
+parameter vector.
+
+This contract rolls back published state, not opaque BDF/LSODE2 multistep or
+controller history. Native history is discarded after failure and rebuilt on
+the next segment. Existing mutating `PreparedStiffSolver` methods are unchanged.

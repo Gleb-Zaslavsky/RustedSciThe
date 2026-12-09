@@ -32,6 +32,17 @@ scale and remaining interval. It is not an error estimator, adaptive controller,
 or accuracy guarantee. It still holds the chosen step fixed during each Newton
 solve. Do not treat it as an automatic accuracy mode.
 
+## Optional Hard State Bounds
+
+`IvpStateBounds::try_new(lower, upper)` configures an optional inclusive range
+for each state component (`None` leaves that side unbounded). Install it with
+`BE::try_set_state_bounds(Some(bounds))` before solving. BE checks the initial
+state, heuristic probes, Newton states, and finite-difference perturbations
+before invoking user RHS/Jacobian callbacks. A violation is returned as a typed
+`BeError::StateBoundViolation` (or `BeError::Newton(NreError::StateBoundViolation)`);
+the solver never clips or projects a state. Bounds are opt-in and do not change
+the Newton acceptance or stopping rule.
+
 ## Symbolic Lambdify and Parameter Reuse
 
 Use symbolic `Expr` equations when that representation is convenient. Select
@@ -69,7 +80,8 @@ Prefer `BE::try_new_with_options`, `try_set_initial`, `try_solve`, and
 `try_continue_to`. They return typed `BeError` values, including invalid
 configuration, backend, generated-backend, Newton, step-underflow, and step-limit
 failures. `BeStatus` distinguishes `Running`, `Finished`, `StoppedByCondition`,
-and `Failed`. Compatibility methods such as `solve` may panic on errors.
+`StoppedByEvent`, and `Failed`. Compatibility methods such as `solve` may panic
+on errors.
 `numerical::BE::prelude` re-exports the commonly used BE, NRE, symbolic and
 nalgebra types for concise imports.
 
@@ -79,8 +91,23 @@ solve retains the accepted prefix rather than exposing a partially computed
 step. `trajectory()` provides the same data by reference, avoiding a full
 trajectory clone when callers only need to inspect or serialize results.
 
+After a solve, `sample_on_grid(&SampleGrid)` explicitly resamples the retained
+trajectory with piecewise-linear interpolation. It performs no RHS/Jacobian
+calls and does not change the native accepted-step trajectory or telemetry.
+For early stop/event termination, only requested times reached by the solve are
+returned; extrapolation is rejected.
+
 Stop conditions are checked on accepted samples within the configured
 neighborhood. They do not interpolate a crossing or localize an event.
+
+For symbolic problems, `try_set_events` provides separate opt-in event
+localization. It detects sign changes only across accepted steps and uses
+piecewise-linear interpolation on that accepted interval. A terminal event
+sets `BeStatus::StoppedByEvent`, records bounded occurrences and truncates the
+returned trajectory at the localized root. The event evaluator is
+`ExprLambdify`, independent of the RHS frontend/AOT setting. Tangencies and
+multiple unbracketed roots inside one step are not guaranteed to be found.
+The legacy sampled stop-condition API is unchanged.
 
 ## Telemetry
 
@@ -98,8 +125,8 @@ Check dimensions, finite inputs, the fixed-step convergence of the actual model,
 and an independent reference. Analytic-Jacobian and finite-difference routes
 should be compared where practical. The implementation currently uses dense
 Newton matrices; it does not provide sparse Jacobians, adaptive error control,
-Jacobian/LU reuse, or event localization. These are separate future extensions,
-not implicit properties of Backward Euler.
+Jacobian/LU reuse, or dense-output interpolation. Event localization is
+piecewise linear on accepted steps, not an exact continuous extension.
 
 See [`BE_STORY_TESTS.md`](BE_STORY_TESTS.md),
 [`BE_BENCHMARKS.md`](BE_BENCHMARKS.md), and

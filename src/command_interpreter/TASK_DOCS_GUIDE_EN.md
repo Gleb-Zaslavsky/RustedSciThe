@@ -441,6 +441,46 @@ Backward Euler accepts `step_size`, `tolerance`, `max_iterations`, and
 `atol`, `max_step`, and `first_step`. LSODE/LSODA/LSODE2 accept `rtol`,
 `atol`, `max_step`, `first_step`, and `vectorized`.
 
+Stiff native routes also accept optional hard state bounds:
+`state_lower_bounds` and `state_upper_bounds` are numeric arrays in the exact
+declared unknown order. Either side may be omitted; omitted sides are
+unbounded. Bounds reject invalid initial/trial states and never clip or project
+them. They are supported by BDF, Radau5, Backward Euler and LSODE2.
+
+Radau5, Backward Euler and LSODE2 native-solve tasks can additionally stop at
+one scalar event surface. For example:
+
+```text
+solver_options
+event_id: converted_mass
+event_expression: product + intermediate - 0.8
+event_direction: rising
+event_terminal: true
+event_time_tolerance: 1e-8
+event_max_localization_iterations: 64
+event_max_occurrences: 128
+```
+
+The expression uses the declared independent-variable, unknown and parameter
+names. `event_direction` is `rising`, `falling` or `either`; direction follows
+integration order. `event_id` defaults to `event`, direction to `either`, and
+`event_terminal` to `true`. The three numeric limits shown have the defaults
+above and must be positive. The task result includes localized occurrences
+only when an event was requested, and reports terminal completion as
+`stopped_by_event` while the task envelope status remains `succeeded`. The
+`result.event_occurrences` object contains each retained ID, localized time,
+terminal flag and state. The JSON envelope inlines at most 64 occurrences and
+4096 state scalars; it reports omitted occurrence/state payload explicitly.
+Task documents cap `event_max_occurrences` at 4096 to bound native retained
+event data. Event localization uses accepted-trajectory interpolation;
+it does not promise detection of tangencies or multiple roots hidden within an
+accepted step. Nonstiff routes reject event options; LSODE2 bridge and
+probe execution modes reject them because they do not expose the native
+accepted-step interpolant. This initial task-document form accepts one event
+surface; the direct StiffAPI supports multiple surfaces. Events/bounds cannot
+currently be combined with parameter continuation because per-segment
+constraint and event-state semantics are not defined.
+
 ### 3.5 Parameter continuation
 
 Continuation keeps the symbolic RHS and supports `fresh`, `warm`, and

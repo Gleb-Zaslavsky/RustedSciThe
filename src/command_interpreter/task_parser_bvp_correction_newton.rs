@@ -230,16 +230,16 @@ pub(super) fn run_task(
         interval: (spec.mesh.t0, spec.mesh.t_end),
         steps: spec.mesh.n_steps,
     };
-    let mut solver = CorrectionNewtonSolver::from_symbolic(problem, options)
-        .map_err(BvpTaskError::CorrectionNewton)?;
+    let mut solver =
+        CorrectionNewtonSolver::from_symbolic(problem, options).map_err(BvpTaskError::from)?;
     let report = match cancellation {
         Some(token) => solver.solve_with_cancellation_token(token),
         None => solver.solve(),
     }
-    .map_err(BvpTaskError::CorrectionNewton)?;
+    .map_err(BvpTaskError::from)?;
     let values = solver
         .full_grid_values(&report.state)
-        .map_err(BvpTaskError::CorrectionNewton)?;
+        .map_err(BvpTaskError::from)?;
     let mesh = uniform_bvp_mesh(spec.mesh.t0, spec.mesh.t_end, values.nrows());
     let plan = spec.postprocessing.to_plan("bvp_result.csv");
     if !plan.actions.is_empty() {

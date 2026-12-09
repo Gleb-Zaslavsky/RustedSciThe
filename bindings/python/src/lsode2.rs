@@ -37,6 +37,7 @@ use crate::errors::{
     SolverPanicState, UnsupportedOptionError, annotate, catch_panic,
 };
 use crate::expr::PyExpr;
+use crate::ivp_events::{PyIvpEvent, PyIvpEventOccurrence, PyIvpEventOptions};
 use crate::parameter_loop::{PyIvpParameterLoopPoint, run_parameter_loop};
 use crate::telemetry::write_report;
 
@@ -360,6 +361,17 @@ pub(crate) fn map_lsode2_error(error: Lsode2Error) -> PyErr {
             Lsode2Error::InvalidConfig(message) => InvalidConfigurationError::new_err(message),
             Lsode2Error::GeneratedBackend(error) => map_ivp_backend_error(error),
             Lsode2Error::Bridge(error) => crate::bdf::map_bdf_error(error),
+            Lsode2Error::StateBoundsConfiguration(_) => {
+                InvalidConfigurationError::new_err(error.to_string())
+            }
+            Lsode2Error::StateBoundsMustBeSetBeforePreparation => {
+                InvalidConfigurationError::new_err(error.to_string())
+            }
+            Lsode2Error::StateBoundViolation(_) => SolverError::new_err(error.to_string()),
+            Lsode2Error::EventConfiguration(_)
+            | Lsode2Error::EventEvaluation(_)
+            | Lsode2Error::EventScan(_) => SolverError::new_err(error.to_string()),
+            Lsode2Error::Sampling(error) => map_lsode2_sampling_error(error),
             Lsode2Error::NativeStep(message) => SolverError::new_err(message),
             Lsode2Error::Cancelled { .. } => SolverError::new_err(error.to_string()),
         },
@@ -368,6 +380,19 @@ pub(crate) fn map_lsode2_error(error: Lsode2Error) -> PyErr {
         "native",
         &native_kind,
     )
+}
+
+pub(crate) fn map_lsode2_sampling_error(
+    error: rustedscithe_core::numerical::LSODE2::solver::Lsode2SamplingError,
+) -> PyErr {
+    if matches!(
+        &error,
+        rustedscithe_core::numerical::LSODE2::solver::Lsode2SamplingError::UnsupportedExecutionRoute
+    ) {
+        UnsupportedOptionError::new_err(error.to_string())
+    } else {
+        InvalidConfigurationError::new_err(error.to_string())
+    }
 }
 
 fn map_ivp_backend_error(error: IvpBackendError) -> PyErr {
@@ -417,6 +442,8 @@ fn map_ivp_backend_error(error: IvpBackendError) -> PyErr {
 pub struct Lsode2Solution {
     times: Vec<f64>,
     states: Vec<Vec<f64>>,
+    sampled_times: Option<Vec<f64>>,
+    sampled_states: Option<Vec<Vec<f64>>>,
     status: String,
     method: String,
     controller_mode: String,
@@ -439,6 +466,20 @@ impl Lsode2Solution {
     pub(crate) fn from_solver(solver: &Lsode2Solver) -> Self {
         let summary = solver.summary();
         let (times, values) = solver.get_result();
+        let (sampled_times, sampled_states) =
+            solver
+                .sampled_result_ref()
+                .map_or((None, None), |(times, states)| {
+                    (
+                        Some(times.iter().copied().collect()),
+                        Some(
+                            states
+                                .row_iter()
+                                .map(|row| row.iter().copied().collect())
+                                .collect(),
+                        ),
+                    )
+                });
         let statistics = summary.statistics;
         let native = summary.native_statistics;
         let evaluation = summary.evaluation_telemetry;
@@ -632,6 +673,8 @@ impl Lsode2Solution {
                 .row_iter()
                 .map(|row| row.iter().copied().collect())
                 .collect(),
+            sampled_times,
+            sampled_states,
             status: summary.status,
             method: summary.method.to_owned(),
             controller_mode: summary.algorithm.controller_mode.to_owned(),
@@ -662,6 +705,16 @@ impl Lsode2Solution {
     /// State rows corresponding to [`Self::times`].
     pub fn states(&self) -> Vec<Vec<f64>> {
         self.states.clone()
+    }
+
+    /// Optional accepted-step dense-output samples requested before solving.
+    pub fn sampled_times(&self) -> Option<Vec<f64>> {
+        self.sampled_times.clone()
+    }
+
+    /// State rows corresponding to [`Self::sampled_times`], when configured.
+    pub fn sampled_states(&self) -> Option<Vec<Vec<f64>>> {
+        self.sampled_states.clone()
     }
 
     /// Owned NumPy array with shape `(accepted_times, state_dimension)`.
@@ -911,7 +964,7 @@ impl Lsode2PythonSolver {
     /// Optional callback arguments provide a residual and, when available, an
     /// analytical Jacobian; omit the Jacobian to use the native fallback.
     #[new]
-    #[pyo3(signature=(expressions, state_variables, time_variable, y0, t0, t_end, max_step, rtol=1e-6, atol=1e-8, options=None, method="bdf", band_lower=None, band_upper=None, parameters=None, parameter_values=None, residual_callback=None, jacobian_callback=None, substitutions=None))]
+    #[pyo3(signature=(expressions, state_variables, time_variable, y0, t0, t_end, max_step, rtol=1e-6, atol=1e-8, options=None, method="bdf", band_lower=None, band_upper=None, parameters=None, parameter_values=None, residual_callback=None, jacobian_callback=None, substitutions=None, sample_count=None, sample_times=None))]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         expressions: Vec<PyExpr>,
@@ -932,6 +985,8 @@ impl Lsode2PythonSolver {
         residual_callback: Option<Py<PyAny>>,
         jacobian_callback: Option<Py<PyAny>>,
         substitutions: Option<HashMap<String, PyExpr>>,
+        sample_count: Option<usize>,
+        sample_times: Option<Vec<f64>>,
     ) -> PyResult<Self> {
         validate_names(&state_variables, "state_variables")?;
         finite_vector(&y0, "y0")?;
@@ -1129,6 +1184,11 @@ impl Lsode2PythonSolver {
         let mut solver = catch_panic("construct", "lsode2", &route, || {
             Lsode2Solver::new(config).map_err(map_lsode2_error)
         })?;
+        if let Some(grid) = crate::bdf::bdf_sample_grid(t0, t_end, sample_count, sample_times)? {
+            solver
+                .try_set_sample_grid(grid)
+                .map_err(map_lsode2_sampling_error)?;
+        }
         solver.set_logging_level(logging_level);
         Ok(Self {
             solver,
@@ -1171,6 +1231,65 @@ impl Lsode2PythonSolver {
     /// Whether symbolic preparation has completed successfully.
     pub fn is_prepared(&self) -> bool {
         self.solver.is_prepared()
+    }
+
+    /// Configure optional hard bounds before preparation.
+    ///
+    /// Each sequence has one entry per state; `None` leaves that side
+    /// unbounded for the component. Out-of-bounds trial states fail the solve
+    /// and are never clipped or projected.
+    pub fn set_state_bounds(
+        &mut self,
+        lower: Vec<Option<f64>>,
+        upper: Vec<Option<f64>>,
+    ) -> PyResult<()> {
+        let bounds =
+            rustedscithe_core::numerical::ivp_constraints::IvpStateBounds::try_new(lower, upper)
+                .map_err(|error| InvalidConfigurationError::new_err(error.to_string()))?;
+        self.solver
+            .try_set_state_bounds(Some(bounds))
+            .map_err(map_lsode2_error)
+    }
+
+    /// Configure scalar events for the native LSODE2 route only.
+    pub fn try_set_events(
+        &mut self,
+        events: Vec<PyIvpEvent>,
+        options: PyRef<'_, PyIvpEventOptions>,
+    ) -> PyResult<()> {
+        self.solver
+            .try_set_events(
+                events.into_iter().map(|event| event.inner).collect(),
+                options.inner,
+            )
+            .map_err(map_lsode2_error)
+    }
+
+    /// Remove configured events and clear their retained occurrences.
+    pub fn clear_events(&mut self) {
+        self.solver.clear_events();
+    }
+
+    #[getter]
+    /// Whether this LSODE2 execution route can localize scalar events.
+    pub fn event_capability(&self) -> &'static str {
+        if self.solver.supports_event_monitor() {
+            "supported"
+        } else {
+            "unsupported"
+        }
+    }
+
+    #[getter]
+    /// Localized events from the latest native solve, or `None` if not configured.
+    pub fn event_occurrences(&self) -> Option<Vec<PyIvpEventOccurrence>> {
+        self.solver.event_occurrences().map(|occurrences| {
+            occurrences
+                .iter()
+                .cloned()
+                .map(PyIvpEventOccurrence::from)
+                .collect()
+        })
     }
 
     /// Integrate the configured initial-value problem and return its trajectory.
@@ -1539,7 +1658,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn route_requires_bandwidth_for_banded_layout() {
+    fn route_infers_banded_layout_when_bandwidth_is_omitted() {
         let options = SolverOptions::new(
             Some("expr_legacy"),
             Some("lambdify"),
@@ -1552,7 +1671,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(validate_route(&options, None, None).is_err());
+        assert!(validate_route(&options, None, None).is_ok());
         assert!(validate_route(&options, Some(1), Some(1)).is_ok());
     }
 }

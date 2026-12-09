@@ -85,6 +85,8 @@
 !README.md
 !/performance/TODO.md
 !/performance/METRIC_CONTRACTS.md
+!/src/numerical/Radau/TODO.md
+!/src/numerical/interpolation/TODO.md
 !**/*[Gg][Uu][Ii][Dd][Ee]*.md
 !/bindings/python/TODO.md
 !/bindings/python/**/*.md

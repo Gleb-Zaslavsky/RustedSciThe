@@ -9,6 +9,7 @@ use nalgebra::DVector;
 use super::callbacks::{DenseJacobianCallback, validate_callback_output};
 use super::error::{RadauError, RadauStage};
 use super::native_callbacks::NativeResidualFn;
+use crate::numerical::ivp_constraints::IvpStateBounds;
 
 /// Component-wise forward-difference Jacobian fallback.
 pub(crate) struct FiniteDifferenceJacobianCallback {
@@ -16,6 +17,7 @@ pub(crate) struct FiniteDifferenceJacobianCallback {
     atol: f64,
     state: Vec<f64>,
     probes: Option<u64>,
+    bounds: Option<IvpStateBounds>,
 }
 
 impl FiniteDifferenceJacobianCallback {
@@ -25,7 +27,19 @@ impl FiniteDifferenceJacobianCallback {
             atol,
             state: Vec::new(),
             probes: track_probes.then_some(0),
+            bounds: None,
         }
+    }
+
+    pub(crate) fn with_bounds(
+        residual: NativeResidualFn,
+        atol: f64,
+        track_probes: bool,
+        bounds: &IvpStateBounds,
+    ) -> Self {
+        let mut callback = Self::new(residual, atol, track_probes);
+        callback.bounds = Some(bounds.clone());
+        callback
     }
 
     /// Number of residual evaluations performed internally by FD Jacobians.
@@ -36,6 +50,13 @@ impl FiniteDifferenceJacobianCallback {
 
 impl DenseJacobianCallback for FiniteDifferenceJacobianCallback {
     fn eval_into(&mut self, t: f64, y: &[f64], out: &mut [f64]) -> Result<(), RadauError> {
+        if let Some(violation) = self
+            .bounds
+            .as_ref()
+            .and_then(|bounds| bounds.violation(t, y))
+        {
+            return Err(RadauError::StateBoundViolation(violation));
+        }
         let dimension = y.len();
         let expected = dimension
             .checked_mul(dimension)
@@ -62,6 +83,14 @@ impl DenseJacobianCallback for FiniteDifferenceJacobianCallback {
                 h = eps;
             }
             self.state[column] = y[column] + h;
+            if let Some(violation) = self
+                .bounds
+                .as_ref()
+                .and_then(|bounds| bounds.violation(t, &self.state))
+            {
+                self.state[column] = y[column];
+                return Err(RadauError::StateBoundViolation(violation));
+            }
             let perturbed = (self.residual)(t, &DVector::from_column_slice(&self.state));
             if let Some(probes) = &mut self.probes {
                 *probes = probes.saturating_add(1);

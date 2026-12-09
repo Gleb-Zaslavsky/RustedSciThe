@@ -8,11 +8,17 @@
 
 use std::collections::{HashMap, HashSet};
 
-use nalgebra::DVector;
+use nalgebra::{DMatrix, DVector};
 use pyo3::prelude::*;
 
 use rustedscithe_core::numerical::BE::{
     BE, BeError, BeSolverOptions, BeSymbolicAssemblyBackend, BeTelemetryMode,
+};
+use rustedscithe_core::numerical::interpolation::trajectory_sampling::{
+    SampleGrid, linear_resample,
+};
+use rustedscithe_core::numerical::ivp_events::{
+    IvpEventDefinition, IvpEventOccurrence, IvpEventOptions,
 };
 use rustedscithe_core::symbolic::symbolic_ivp::IvpBackendError;
 
@@ -23,6 +29,7 @@ use crate::errors::{
     UnsupportedOptionError, catch_panic,
 };
 use crate::expr::PyExpr;
+use crate::ivp_events::{PyIvpEvent, PyIvpEventOccurrence, PyIvpEventOptions};
 use crate::parameter_loop::{PyIvpParameterLoopPoint, run_parameter_loop};
 use crate::telemetry::write_report;
 
@@ -159,6 +166,7 @@ pub struct BackwardEulerSolution {
     aot_metadata: std::collections::HashMap<String, String>,
     aot_counters: std::collections::HashMap<String, u64>,
     aot_timings_ms: std::collections::HashMap<String, f64>,
+    event_occurrences: Vec<IvpEventOccurrence>,
 }
 
 impl BackwardEulerSolution {
@@ -239,12 +247,23 @@ impl BackwardEulerSolution {
             aot_metadata,
             aot_counters,
             aot_timings_ms,
+            event_occurrences: solver.event_occurrences().to_vec(),
         }
     }
 }
 
 #[pymethods]
 impl BackwardEulerSolution {
+    /// Localized events found during this solve; empty when none were configured.
+    #[getter]
+    pub fn event_occurrences(&self) -> Vec<PyIvpEventOccurrence> {
+        self.event_occurrences
+            .iter()
+            .cloned()
+            .map(PyIvpEventOccurrence::from)
+            .collect()
+    }
+
     /// Accepted output times, including the initial point.
     pub fn times(&self) -> Vec<f64> {
         self.times.clone()
@@ -263,6 +282,44 @@ impl BackwardEulerSolution {
     /// Owned NumPy array containing the accepted output times.
     pub fn times_array<'py>(&self, py: Python<'py>) -> Bound<'py, numpy::PyArray1<f64>> {
         crate::numpy_support::vector(py, &self.times)
+    }
+
+    /// Explicitly linearly resample this accepted trajectory at caller times.
+    /// Extrapolation is rejected; after early termination, times must be within
+    /// the returned trajectory interval.
+    pub fn resample_at<'py>(
+        &self,
+        py: Python<'py>,
+        sample_times: Vec<f64>,
+    ) -> PyResult<(
+        Bound<'py, numpy::PyArray1<f64>>,
+        Bound<'py, numpy::PyArray2<f64>>,
+    )> {
+        let start = *self.times.first().ok_or_else(|| {
+            InvalidConfigurationError::new_err("Backward Euler solution has no times")
+        })?;
+        let end = *self.times.last().unwrap_or(&start);
+        let grid = SampleGrid::explicit(sample_times, start, end)
+            .map_err(|error| InvalidConfigurationError::new_err(error.to_string()))?;
+        resample_be_solution(self, py, &grid)
+    }
+
+    /// Explicitly resample uniformly over the interval reached by this solve.
+    pub fn resample_uniform<'py>(
+        &self,
+        py: Python<'py>,
+        sample_count: usize,
+    ) -> PyResult<(
+        Bound<'py, numpy::PyArray1<f64>>,
+        Bound<'py, numpy::PyArray2<f64>>,
+    )> {
+        let start = *self.times.first().ok_or_else(|| {
+            InvalidConfigurationError::new_err("Backward Euler solution has no times")
+        })?;
+        let end = *self.times.last().unwrap_or(&start);
+        let grid = SampleGrid::uniform(start, end, sample_count)
+            .map_err(|error| InvalidConfigurationError::new_err(error.to_string()))?;
+        resample_be_solution(self, py, &grid)
     }
 
     #[getter]
@@ -372,6 +429,38 @@ impl BackwardEulerSolution {
 /// execution route; unsupported combinations are rejected. Construction
 /// validates the problem, while symbolic callback generation remains lazy
 /// until `solve()` or `continue_to()`.
+fn resample_be_solution<'py>(
+    solution: &BackwardEulerSolution,
+    py: Python<'py>,
+    grid: &SampleGrid,
+) -> PyResult<(
+    Bound<'py, numpy::PyArray1<f64>>,
+    Bound<'py, numpy::PyArray2<f64>>,
+)> {
+    let state_count = solution.states.first().map_or(0, Vec::len);
+    if solution.states.iter().any(|row| row.len() != state_count) {
+        return Err(InvalidConfigurationError::new_err(
+            "Backward Euler trajectory has inconsistent state dimensions",
+        ));
+    }
+    let values = DMatrix::from_fn(solution.states.len(), state_count, |row, col| {
+        solution.states[row][col]
+    });
+    let sampled = linear_resample(&solution.times, &values, grid)
+        .map_err(|error| InvalidConfigurationError::new_err(error.to_string()))?;
+    let rows = (0..sampled.nrows())
+        .map(|row| {
+            (0..sampled.ncols())
+                .map(|col| sampled[(row, col)])
+                .collect()
+        })
+        .collect::<Vec<Vec<f64>>>();
+    Ok((
+        crate::numpy_support::vector(py, grid.times()),
+        crate::numpy_support::matrix(py, &rows)?,
+    ))
+}
+
 #[pyclass(name = "BackwardEulerSolver", module = "rustedscithe", unsendable)]
 pub struct BackwardEulerSolver {
     solver: BE,
@@ -556,6 +645,25 @@ impl BackwardEulerSolver {
         panic_state.run("validate", "backward_euler", &route, || {
             self.solver.try_check().map_err(map_be_error)
         })
+    }
+
+    /// Configure scalar event surfaces before solving this symbolic IVP.
+    pub fn try_set_events(
+        &mut self,
+        events: Vec<PyIvpEvent>,
+        options: PyRef<'_, PyIvpEventOptions>,
+    ) -> PyResult<()> {
+        let definitions: Vec<IvpEventDefinition> =
+            events.into_iter().map(|event| event.inner).collect();
+        let native_options: IvpEventOptions = options.inner;
+        self.solver
+            .try_set_events(definitions, native_options)
+            .map_err(map_be_error)
+    }
+
+    /// Disable event detection without changing the prepared IVP problem.
+    pub fn clear_events(&mut self) {
+        self.solver.clear_events();
     }
 
     /// Integrate the configured interval and return a detached trajectory.
@@ -781,6 +889,8 @@ pub(crate) fn map_be_error(error: BeError) -> PyErr {
     crate::errors::annotate_native(
         match error {
             BeError::InvalidConfiguration(_) => InvalidConfigurationError::new_err(message),
+            BeError::StateBoundsConfiguration(_) => InvalidConfigurationError::new_err(message),
+            BeError::StateBoundViolation(_) => SolverError::new_err(message),
             BeError::Backend(error) => map_backend_error(error),
             BeError::GeneratedBackend(error) => {
                 map_backend_error(IvpBackendError::from_generated_error(error))
@@ -788,6 +898,10 @@ pub(crate) fn map_be_error(error: BeError) -> PyErr {
             BeError::StepLimit { .. } => ExhaustionError::new_err(message),
             BeError::Newton(_) | BeError::StepUnderflow { .. } => SolverError::new_err(message),
             BeError::Cancelled { .. } => SolverError::new_err(message),
+            BeError::EventConfiguration(_) => InvalidConfigurationError::new_err(message),
+            BeError::EventEvaluation(_) | BeError::EventScan(_) | BeError::Sampling(_) => {
+                SolverError::new_err(message)
+            }
         },
         "solve",
         "backward_euler",

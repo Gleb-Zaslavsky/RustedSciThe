@@ -12,8 +12,14 @@ use super::native_step_engine::{
     Lsode2NativeStepAttemptReport, Lsode2NativeStepEngine, Lsode2NativeStepMethod,
     PreparedNativeCallbacks,
 };
+use super::state::Lsode2DenseOutputError;
 use super::statistics::Lsode2NativeStatistics;
 use crate::numerical::CancellationToken;
+use crate::numerical::interpolation::trajectory_sampling::SampleGrid;
+use crate::numerical::ivp_constraints::IvpStateBoundViolation;
+use crate::numerical::ivp_events::{
+    IvpEventEvaluationError, IvpEventMonitor, IvpEventOccurrence, IvpEventScanError,
+};
 use crate::symbolic::ivp_telemetry::IvpWarmStage;
 use crate::symbolic::symbolic_ivp::IvpBackendError;
 
@@ -43,12 +49,19 @@ pub struct Lsode2NativeIntegrationSummary {
     pub total_iterations: usize,
     pub reached_t_bound: bool,
     pub reached_stop_condition: bool,
+    pub reached_terminal_event: bool,
+    pub event_occurrences: Vec<IvpEventOccurrence>,
     pub termination_kind: Lsode2NativeTerminationKind,
     pub final_t: f64,
     pub final_h: f64,
     pub final_y: Vec<f64>,
     pub accepted_t_history: Vec<f64>,
     pub accepted_y_history: Vec<Vec<f64>>,
+    /// Optional solver-native samples evaluated from each accepted Nordsieck
+    /// polynomial. The ordinary accepted-step trajectory remains unchanged.
+    pub sampled_t_history: Option<Vec<f64>>,
+    /// Sampled state rows stored contiguously in row-major order.
+    pub sampled_y_history: Option<Vec<f64>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +69,7 @@ pub enum Lsode2NativeTerminationKind {
     ReachedTBound,
     ReachedStopCondition,
     ReachedTBoundAndStopCondition,
+    ReachedTerminalEvent,
     LimitsExhausted,
 }
 
@@ -65,6 +79,7 @@ impl Lsode2NativeTerminationKind {
             Self::ReachedTBound => "reached_t_bound",
             Self::ReachedStopCondition => "reached_stop_condition",
             Self::ReachedTBoundAndStopCondition => "reached_t_bound_and_stop_condition",
+            Self::ReachedTerminalEvent => "reached_terminal_event",
             Self::LimitsExhausted => "limits_exhausted",
         }
     }
@@ -74,7 +89,33 @@ impl Lsode2NativeTerminationKind {
 pub struct Lsode2NativeIntegrationOutcome {
     pub summary: Option<Lsode2NativeIntegrationSummary>,
     pub cancelled_state: Option<Lsode2NativePartialState>,
+    pub state_bound_violation: Option<IvpStateBoundViolation>,
+    pub event_error: Option<Lsode2NativeEventError>,
     pub statistics: Lsode2NativeStatistics,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Lsode2NativeEventError {
+    Evaluation(IvpEventEvaluationError),
+    Scan(IvpEventScanError<Lsode2DenseOutputError>),
+}
+
+impl std::fmt::Display for Lsode2NativeEventError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Evaluation(error) => error.fmt(formatter),
+            Self::Scan(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for Lsode2NativeEventError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Evaluation(error) => Some(error),
+            Self::Scan(error) => Some(error),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -141,6 +182,62 @@ where
         Lsode2NativeStepMethod,
     ) -> Option<Lsode2NativeStepMethod>,
 {
+    run_native_integration_for_method_with_policy_optional_callbacks_and_events(
+        config,
+        limits,
+        method,
+        callbacks,
+        next_method_policy,
+        cancellation,
+        None,
+    )
+}
+
+pub(crate) fn run_native_integration_for_method_with_policy_optional_callbacks_and_events<F>(
+    config: &Lsode2ProblemConfig,
+    limits: Lsode2NativeIntegrationLimits,
+    method: Lsode2NativeStepMethod,
+    callbacks: Option<&PreparedNativeCallbacks>,
+    next_method_policy: F,
+    cancellation: Option<&CancellationToken>,
+    events: Option<&mut IvpEventMonitor>,
+) -> Result<Lsode2NativeIntegrationOutcome, IvpBackendError>
+where
+    F: FnMut(
+        &Lsode2NativeStepAttemptReport,
+        Lsode2NativeStepMethod,
+    ) -> Option<Lsode2NativeStepMethod>,
+{
+    run_native_integration_for_method_with_policy_optional_callbacks_events_and_samples(
+        config,
+        limits,
+        method,
+        callbacks,
+        next_method_policy,
+        cancellation,
+        events,
+        None,
+    )
+}
+
+pub(crate) fn run_native_integration_for_method_with_policy_optional_callbacks_events_and_samples<
+    F,
+>(
+    config: &Lsode2ProblemConfig,
+    limits: Lsode2NativeIntegrationLimits,
+    method: Lsode2NativeStepMethod,
+    callbacks: Option<&PreparedNativeCallbacks>,
+    next_method_policy: F,
+    cancellation: Option<&CancellationToken>,
+    mut events: Option<&mut IvpEventMonitor>,
+    sample_grid: Option<&SampleGrid>,
+) -> Result<Lsode2NativeIntegrationOutcome, IvpBackendError>
+where
+    F: FnMut(
+        &Lsode2NativeStepAttemptReport,
+        Lsode2NativeStepMethod,
+    ) -> Option<Lsode2NativeStepMethod>,
+{
     run_native_integration_for_method_with_policy_and_callbacks(
         config,
         limits,
@@ -148,6 +245,8 @@ where
         callbacks,
         next_method_policy,
         cancellation,
+        events,
+        sample_grid,
     )
 }
 
@@ -164,6 +263,8 @@ pub(crate) fn run_native_integration_for_method_with_prepared_callbacks(
         Some(callbacks),
         |_, _| None,
         None,
+        None,
+        None,
     )
 }
 
@@ -174,6 +275,8 @@ fn run_native_integration_for_method_with_policy_and_callbacks<F>(
     callbacks: Option<&PreparedNativeCallbacks>,
     mut next_method_policy: F,
     cancellation: Option<&CancellationToken>,
+    mut events: Option<&mut IvpEventMonitor>,
+    sample_grid: Option<&SampleGrid>,
 ) -> Result<Lsode2NativeIntegrationOutcome, IvpBackendError>
 where
     F: FnMut(
@@ -181,6 +284,9 @@ where
         Lsode2NativeStepMethod,
     ) -> Option<Lsode2NativeStepMethod>,
 {
+    if let Some(callbacks) = callbacks {
+        callbacks.clear_state_bound_violation();
+    }
     let mut engine = {
         let _engine_setup_scope = config
             .telemetry
@@ -197,15 +303,38 @@ where
                 return Ok(Lsode2NativeIntegrationOutcome {
                     summary: None,
                     cancelled_state: None,
+                    state_bound_violation: None,
+                    event_error: None,
                     statistics: Lsode2NativeStatistics::default(),
                 });
             }
             Err(error) => {
                 config.telemetry.record_error();
+                if let Some(violation) =
+                    callbacks.and_then(PreparedNativeCallbacks::take_state_bound_violation)
+                {
+                    return Ok(Lsode2NativeIntegrationOutcome {
+                        summary: None,
+                        cancelled_state: None,
+                        state_bound_violation: Some(violation),
+                        event_error: None,
+                        statistics: Lsode2NativeStatistics::default(),
+                    });
+                }
                 return Err(error);
             }
         }
     };
+    if let Some(violation) = callbacks.and_then(PreparedNativeCallbacks::take_state_bound_violation)
+    {
+        return Ok(Lsode2NativeIntegrationOutcome {
+            summary: None,
+            cancelled_state: None,
+            state_bound_violation: Some(violation),
+            event_error: None,
+            statistics: engine.statistics().clone(),
+        });
+    }
     let _controller_scope = config.telemetry.scoped_warm_stage(IvpWarmStage::Controller);
 
     let mut first_report: Option<Lsode2NativeStepAttemptReport> = None;
@@ -216,9 +345,50 @@ where
     let mut rejected_steps = 0usize;
     let mut total_iterations = 0usize;
     let mut reached_stop_condition = false;
+    let mut reached_terminal_event = false;
+    let mut terminal_event_occurrence: Option<IvpEventOccurrence> = None;
     let initial_state = engine.state_snapshot();
+    let initial_y = engine.current_solution();
+    if let Some(events) = events.as_deref_mut()
+        && let Err(error) = events.initialize(initial_state.t, &initial_y)
+    {
+        return Ok(Lsode2NativeIntegrationOutcome {
+            summary: None,
+            cancelled_state: None,
+            state_bound_violation: None,
+            event_error: Some(Lsode2NativeEventError::Evaluation(error)),
+            statistics: engine.statistics().clone(),
+        });
+    }
     let mut accepted_t_history = vec![initial_state.t];
-    let mut accepted_y_history = vec![engine.current_solution()];
+    let mut accepted_y_history = vec![initial_y];
+    let mut sample_cursor = sample_grid.map(SampleGrid::cursor);
+    let mut sampled_t_history = sample_grid.map(|grid| Vec::with_capacity(grid.len()));
+    let mut sampled_y_history = if let Some(grid) = sample_grid {
+        let value_count = grid.len().checked_mul(config.values.len()).ok_or_else(|| {
+            IvpBackendError::GeneratedBackendFailure {
+                message: "LSODE2 sampled output size overflowed".to_string(),
+            }
+        })?;
+        let mut values = Vec::new();
+        values.try_reserve_exact(value_count).map_err(|error| {
+            IvpBackendError::GeneratedBackendFailure {
+                message: format!("could not reserve LSODE2 sampled output: {error}"),
+            }
+        })?;
+        Some(values)
+    } else {
+        None
+    };
+    let mut sample_state = sample_grid.map(|_| vec![0.0; config.values.len()]);
+    if let Some(grid) = sample_grid
+        && grid.interval() != (config.t0, config.t_bound)
+    {
+        return Err(IvpBackendError::GeneratedBackendFailure {
+            message: "LSODE2 sample grid interval does not match the configured solve interval"
+                .to_string(),
+        });
+    }
     let stop_conditions = resolve_stop_conditions(config);
     let mut current_method = method;
     let mut cancelled_state = None;
@@ -226,6 +396,7 @@ where
     while attempted_steps < limits.max_step_attempts
         && accepted_steps < limits.max_accepted_steps
         && !reached_stop_condition
+        && !reached_terminal_event
         && !reached_t_bound(
             engine.state_snapshot().t,
             config.t_bound,
@@ -248,7 +419,25 @@ where
             break;
         }
         engine.clamp_step_to_t_bound(config.t_bound)?;
-        let report = match engine.step_once() {
+        let step_result = engine.step_once();
+        let accepted_state_violation = callbacks.and_then(|callbacks| {
+            let state = engine.current_solution();
+            let time = engine.state_snapshot().t;
+            callbacks.state_bound_violation(time, &state)
+        });
+        if let Some(violation) = accepted_state_violation
+            .or_else(|| callbacks.and_then(PreparedNativeCallbacks::take_state_bound_violation))
+        {
+            config.telemetry.record_error();
+            return Ok(Lsode2NativeIntegrationOutcome {
+                summary: None,
+                cancelled_state: None,
+                state_bound_violation: Some(violation),
+                event_error: None,
+                statistics: engine.statistics().clone(),
+            });
+        }
+        let report = match step_result {
             Ok(report) => report,
             Err(error) => {
                 config.telemetry.record_error();
@@ -269,13 +458,101 @@ where
             let accepted_y = engine.current_solution();
             accepted_t_history.push(state.t);
             accepted_y_history.push(accepted_y.clone());
+
+            // Match the other stiff routes: an observed cancellation at an
+            // accepted-step boundary takes precedence over event scanning.
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                last_report = Some(report);
+                cancelled_state = Some(Lsode2NativePartialState {
+                    final_t: state.t,
+                    final_h: state.h,
+                    final_y: accepted_y,
+                    accepted_t_history: std::mem::take(&mut accepted_t_history),
+                    accepted_y_history: std::mem::take(&mut accepted_y_history),
+                    attempted_steps,
+                    accepted_steps,
+                    rejected_steps,
+                    total_iterations,
+                });
+                break;
+            }
+
+            if let Some(events) = events.as_deref_mut() {
+                match events.scan_accepted_segment(state.t, &accepted_y, |time, output| {
+                    engine.interpolate_last_accepted_step_into(time, output)
+                }) {
+                    Ok(true) => {
+                        terminal_event_occurrence = events.terminal_occurrence().cloned();
+                        if let Some(occurrence) = &terminal_event_occurrence {
+                            accepted_t_history.pop();
+                            accepted_y_history.pop();
+                            accepted_t_history.push(occurrence.time);
+                            accepted_y_history.push(occurrence.state.clone());
+                            reached_terminal_event = true;
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        config.telemetry.record_error();
+                        return Ok(Lsode2NativeIntegrationOutcome {
+                            summary: None,
+                            cancelled_state: None,
+                            state_bound_violation: None,
+                            event_error: Some(Lsode2NativeEventError::Scan(error)),
+                            statistics: engine.statistics().clone(),
+                        });
+                    }
+                }
+            }
+
+            let stopping_state = terminal_event_occurrence
+                .as_ref()
+                .map_or(accepted_y.as_slice(), |event| event.state.as_slice());
+            if let (Some(grid), Some(cursor), Some(times), Some(states), Some(sample_state)) = (
+                sample_grid,
+                sample_cursor.as_mut(),
+                sampled_t_history.as_mut(),
+                sampled_y_history.as_mut(),
+                sample_state.as_mut(),
+            ) {
+                let accepted_start = accepted_t_history[accepted_t_history.len() - 2];
+                let sample_end = terminal_event_occurrence
+                    .as_ref()
+                    .map_or(state.t, |event| event.time);
+                let indices =
+                    cursor
+                        .take_interval(accepted_start, sample_end)
+                        .map_err(|error| IvpBackendError::GeneratedBackendFailure {
+                            message: format!("LSODE2 sample-grid interval routing failed: {error}"),
+                        })?;
+                for index in indices {
+                    let time = grid.times()[index];
+                    if time == accepted_start {
+                        sample_state
+                            .copy_from_slice(&accepted_y_history[accepted_y_history.len() - 2]);
+                    } else if time == sample_end {
+                        sample_state.copy_from_slice(stopping_state);
+                    } else {
+                        engine
+                            .interpolate_last_accepted_step_into(time, sample_state)
+                            .map_err(|error| IvpBackendError::GeneratedBackendFailure {
+                                message: format!(
+                                    "LSODE2 native sample interpolation failed: {error}"
+                                ),
+                            })?;
+                    }
+                    times.push(time);
+                    states.extend_from_slice(sample_state);
+                }
+            }
+
             reached_stop_condition = {
                 let _stop_scope = config
                     .telemetry
                     .scoped_warm_stage(IvpWarmStage::ControllerStopCondition);
-                stop_condition_reached(&stop_conditions, &accepted_y)
+                stop_condition_reached(&stop_conditions, stopping_state)
             };
-            if !reached_stop_condition {
+            if !reached_stop_condition && !reached_terminal_event {
                 let next_method = {
                     let _switch_scope = config
                         .telemetry
@@ -310,6 +587,8 @@ where
         return Ok(Lsode2NativeIntegrationOutcome {
             summary: None,
             cancelled_state: Some(cancelled_state),
+            state_bound_violation: None,
+            event_error: None,
             statistics: engine.statistics().clone(),
         });
     }
@@ -317,13 +596,27 @@ where
     let summary = match (first_report, last_report) {
         (Some(first_report), Some(last_report)) => {
             let final_state = engine.state_snapshot();
-            let reached_t_bound_now = reached_t_bound(final_state.t, config.t_bound, final_state.h);
-            let termination_kind = match (reached_t_bound_now, reached_stop_condition) {
-                (true, true) => Lsode2NativeTerminationKind::ReachedTBoundAndStopCondition,
-                (true, false) => Lsode2NativeTerminationKind::ReachedTBound,
-                (false, true) => Lsode2NativeTerminationKind::ReachedStopCondition,
-                (false, false) => Lsode2NativeTerminationKind::LimitsExhausted,
+            let reached_t_bound_now = !reached_terminal_event
+                && reached_t_bound(final_state.t, config.t_bound, final_state.h);
+            let termination_kind = if reached_terminal_event {
+                Lsode2NativeTerminationKind::ReachedTerminalEvent
+            } else {
+                match (reached_t_bound_now, reached_stop_condition) {
+                    (true, true) => Lsode2NativeTerminationKind::ReachedTBoundAndStopCondition,
+                    (true, false) => Lsode2NativeTerminationKind::ReachedTBound,
+                    (false, true) => Lsode2NativeTerminationKind::ReachedStopCondition,
+                    (false, false) => Lsode2NativeTerminationKind::LimitsExhausted,
+                }
             };
+            let final_t = terminal_event_occurrence
+                .as_ref()
+                .map_or(final_state.t, |event| event.time);
+            let final_y = terminal_event_occurrence
+                .as_ref()
+                .map_or_else(|| engine.current_solution(), |event| event.state.clone());
+            let event_occurrences = events
+                .as_deref()
+                .map_or_else(Vec::new, |monitor| monitor.occurrences().to_vec());
             Some(Lsode2NativeIntegrationSummary {
                 first_report,
                 last_report,
@@ -334,12 +627,16 @@ where
                 total_iterations,
                 reached_t_bound: reached_t_bound_now,
                 reached_stop_condition,
+                reached_terminal_event,
+                event_occurrences,
                 termination_kind,
-                final_t: final_state.t,
+                final_t,
                 final_h: final_state.h,
-                final_y: engine.current_solution(),
+                final_y,
                 accepted_t_history,
                 accepted_y_history,
+                sampled_t_history,
+                sampled_y_history,
             })
         }
         (None, None) => None,
@@ -354,6 +651,8 @@ where
     Ok(Lsode2NativeIntegrationOutcome {
         summary,
         cancelled_state: None,
+        state_bound_violation: None,
+        event_error: None,
         statistics: engine.statistics().clone(),
     })
 }
@@ -420,6 +719,9 @@ fn stop_condition_reached(conditions: &[ResolvedStopCondition], y: &[f64]) -> bo
 mod tests {
     use super::*;
     use crate::numerical::LSODE2::Lsode2ProblemConfig;
+    use crate::numerical::ivp_events::{
+        IvpEventDefinition, IvpEventDirection, IvpEventOptions, PreparedIvpEvents,
+    };
     use crate::symbolic::ivp_telemetry::{IvpTelemetry, IvpTelemetryMode, IvpWarmStage};
     use crate::symbolic::symbolic_engine::Expr;
     use nalgebra::DVector;
@@ -483,6 +785,69 @@ mod tests {
         assert!(outcome.statistics.native_residual_calls > 0);
         assert!(outcome.statistics.native_jacobian_calls > 0);
         assert!(outcome.statistics.native_linear_solve_calls > 0);
+    }
+
+    #[test]
+    fn terminal_event_localizes_after_native_method_handoff() {
+        let mut config = exponential_decay_config();
+        config.max_step = 0.2;
+        config.first_step = Some(0.2);
+
+        let prepared = PreparedIvpEvents::prepare(
+            vec![IvpEventDefinition::new(
+                "threshold",
+                Expr::parse_expression("y-0.4"),
+                IvpEventDirection::Falling,
+                true,
+            )],
+            &config.arg,
+            &config.values,
+            config.equation_parameters.as_deref().unwrap_or_default(),
+        )
+        .expect("event expression should prepare");
+        let parameters = config
+            .equation_parameter_values
+            .as_ref()
+            .map_or(&[][..], DVector::as_slice);
+        let mut events = IvpEventMonitor::new(
+            prepared,
+            IvpEventOptions::try_new(1e-10, 64, 4).unwrap(),
+            parameters,
+            config.values.len(),
+        )
+        .expect("event monitor should prepare");
+
+        let mut switch_time = None;
+        let outcome = run_native_integration_for_method_with_policy_optional_callbacks_and_events(
+            &config,
+            Lsode2NativeIntegrationLimits::new(500, 500),
+            Lsode2NativeStepMethod::BdfLike,
+            None,
+            |report, current| {
+                if switch_time.is_none() && report.accepted_t().is_some_and(|time| time >= 0.8) {
+                    switch_time = report.accepted_t();
+                    Some(match current {
+                        Lsode2NativeStepMethod::BdfLike => Lsode2NativeStepMethod::AdamsLike,
+                        Lsode2NativeStepMethod::AdamsLike => Lsode2NativeStepMethod::BdfLike,
+                    })
+                } else {
+                    None
+                }
+            },
+            None,
+            Some(&mut events),
+        )
+        .expect("native integration should cross the event after handoff");
+
+        let summary = outcome
+            .summary
+            .expect("terminal event should produce a summary");
+        let switch_time = switch_time.expect("test policy must request the native method handoff");
+        assert!(summary.reached_terminal_event);
+        assert_eq!(summary.event_occurrences.len(), 1);
+        assert!((summary.final_t - 2.5_f64.ln()).abs() <= 2e-6);
+        assert!((summary.final_y[0] - 0.4).abs() <= 2e-8);
+        assert!(switch_time < summary.final_t);
     }
 
     #[test]

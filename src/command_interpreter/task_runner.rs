@@ -878,6 +878,7 @@ impl TaskRunResult {
                 Some(
                     crate::command_interpreter::task_parser_ivp::IvpRunStatus::Finished
                         | crate::command_interpreter::task_parser_ivp::IvpRunStatus::StoppedByCondition
+                        | crate::command_interpreter::task_parser_ivp::IvpRunStatus::StoppedByEvent
                 )
             ),
             Self::Bvp(result) => result.result.is_some(),
@@ -1225,6 +1226,15 @@ fn validate_json_field_shapes(
                     ("lsode2_stop_comparator", String),
                     ("lsode2_stop_target", Number),
                     ("lsode2_stop_tolerance", Number),
+                    ("state_lower_bounds", NumberOrArray),
+                    ("state_upper_bounds", NumberOrArray),
+                    ("event_expression", String),
+                    ("event_id", String),
+                    ("event_direction", String),
+                    ("event_terminal", Boolean),
+                    ("event_time_tolerance", Number),
+                    ("event_max_localization_iterations", Integer),
+                    ("event_max_occurrences", Integer),
                 ],
             )?;
             fields(
@@ -1981,6 +1991,15 @@ const IVP_SOLVER_FIELDS: &[&str] = &[
     "lsode2_stop_comparator",
     "lsode2_stop_target",
     "lsode2_stop_tolerance",
+    "state_lower_bounds",
+    "state_upper_bounds",
+    "event_expression",
+    "event_id",
+    "event_direction",
+    "event_terminal",
+    "event_time_tolerance",
+    "event_max_localization_iterations",
+    "event_max_occurrences",
 ];
 
 fn reject_unknown_json_sections(
@@ -3289,6 +3308,8 @@ mod tests {
             // IVP: pair-style and declared symbolic equations, including inline parameters.
             r#"{"format_version":1,"task":{"solver":"IVP","method":"RK45","schema_version":1},"equations":{"arg":"t","y":"-k*y","parameters":["k"],"parameter_values":[2]},"initial_conditions":{"t0":0,"t_end":1,"y0":[1]}}"#,
             r#"{"format_version":1,"task":{"solver":"IVP","method":"RK45"},"equations":{"unknowns":"y","rhs":"-k*y","parameters":"k","parameter_values":1.0},"initial_conditions":{"t0":0.0,"t_end":1.0,"y0":1.0},"continuation":{"parameter":"k","values":[1.0,2.0]}}"#,
+            // IVP constraints and a localized event use the same fixed JSON contract.
+            r#"{"format_version":1,"task":{"solver":"IVP","method":"Radau5"},"equations":{"unknowns":["a","b"],"rhs":["-a","a"]},"initial_conditions":{"t0":0.0,"t_end":1.0,"y0":[1.0,0.0]},"solver_options":{"state_lower_bounds":[0.0,0.0],"state_upper_bounds":[1.0,1.0],"event_expression":"b-0.5","event_direction":"rising","event_terminal":true}}"#,
             // BVP: both equation styles and documented dynamic state-name sections.
             r#"{"format_version":1,"task":{"solver":"BVP","strategy":"Damped","method":"Sparse"},"equations":{"arg":"x","unknowns":["y","z"],"rhs":["z","-y"]},"boundary_conditions":{"y_left":1.0,"z_right":0.0},"mesh":{"t0":0.0,"t_end":1.0,"n_steps":8},"initial_guess":{"y":0.5,"z":0.0},"bounds":{"y":[0.0,2.0]}}"#,
             r#"{"format_version":1,"task":{"solver":"BVP","strategy":"Frozen","method":"Sparse"},"equations":{"y":"0"},"boundary_conditions":{"y_left":1.0},"mesh":{"t0":0.0,"t_end":1.0,"n_steps":4},"initial_guess":{"guess":[1.0]}}"#,
@@ -3333,6 +3354,39 @@ mod tests {
                 "runtime accepted invalid fixture {index}"
             );
         }
+    }
+
+    #[test]
+    fn json_ivp_executes_bounds_and_event_through_native_solver_route() {
+        let task = r#"{
+            "format_version": 1,
+            "task": {"solver": "IVP", "method": "Radau5"},
+            "equations": {
+                "arg": "t",
+                "unknowns": ["a", "b"],
+                "rhs": ["-5*a", "5*a"]
+            },
+            "initial_conditions": {"t0": 0.0, "t_end": 1.0, "y0": [1.0, 0.0]},
+            "solver_options": {
+                "state_lower_bounds": [0.0, 0.0],
+                "state_upper_bounds": [1.0, 1.0],
+                "event_id": "converted",
+                "event_expression": "b-0.5",
+                "event_direction": "rising",
+                "event_terminal": true,
+                "event_time_tolerance": 1e-9
+            }
+        }"#;
+
+        let result = run_task_from_json(task).expect("JSON task should preflight and execute");
+        let TaskRunResult::Ivp(result) = result else {
+            panic!("expected IVP result")
+        };
+        assert_eq!(result.status.as_deref(), Some("stopped_by_event"));
+        let occurrences = result.event_occurrences.expect("event is requested output");
+        assert_eq!(occurrences.len(), 1);
+        assert_eq!(occurrences[0].id, "converted");
+        assert!((occurrences[0].state[1] - 0.5).abs() < 1e-7);
     }
 
     #[test]

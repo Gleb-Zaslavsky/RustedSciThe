@@ -1221,13 +1221,24 @@ pub(crate) fn run_lsode2_combustion_aot_toolchain_chunking_sparse_banded_cold_ma
             for repeat in 0..repeats {
                 row.runs_total += 1;
                 let run_tag = unique_story_short_tag();
-                let output_dir = PathBuf::from(format!(
-                    "target/l2-aot-cold-matrix/{}/{}/{}/{}",
-                    matrix.label().to_lowercase(),
-                    label.replace('/', "_"),
-                    repeat,
-                    run_tag
-                ));
+                // Rust AOT nests a Cargo target tree under this directory;
+                // keep its test-owned prefix short for Windows link.exe.
+                let output_root = if cfg!(windows) && matches!(toolchain, AotStoryToolchain::Rust) {
+                    std::env::var_os("RST_AOT_TEST_ROOT")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| {
+                            let drive =
+                                std::env::var_os("SystemDrive").unwrap_or_else(|| "C:".into());
+                            PathBuf::from(drive).join("_rst-aot")
+                        })
+                } else {
+                    PathBuf::from("target/l2")
+                };
+                let output_dir = output_root
+                    .join(matrix.label().to_lowercase())
+                    .join(label.replace('/', "_"))
+                    .join(repeat.to_string())
+                    .join(run_tag);
                 let config =
                     combustion_aot_matrix_config(matrix, toolchain, parallel, output_dir.clone());
                 match run_combustion_story_sample_result(label, config, baseline) {

@@ -122,6 +122,21 @@ point in the result, including a partial trajectory when a typed failure
 occurs. It does not promise to catch a panic raised by user code inside a
 callback.
 
+## Native Output Sampling
+
+`BdfSolverOptions::try_with_sample_grid` (or `ODEsolver::with_sample_grid`)
+enables optional output at uniform or explicit times on the configured
+interval. BDF evaluates these values with its Nordsieck continuous extension
+while each accepted interval is still available. Sampling does not constrain
+the adaptive step sequence, call the RHS/Jacobian again, or replace the
+accepted-step trajectory returned by `get_result_ref`; the separate
+`sampled_result_ref` accessor returns the requested-time output. If an event,
+stop condition, cancellation, or failure ends integration early, sampled output
+contains only requested points reached before that endpoint.
+
+When sampling is not configured, the accepted-step path performs no sampling
+allocation or dense-output evaluation.
+
 ## Scope Boundary
 
 The standalone solver stores dense Jacobians and uses dense linear algebra.
@@ -173,9 +188,9 @@ match, and the trajectory remains within the parity envelope.
 This is numerical-core parity evidence for the covered cases, not bitwise
 identity or complete SciPy API parity. Rust's configurable `max_steps`, typed
 callback/error contracts, and no-progress/underflow behavior are Rust API
-features with independent tests. Rust BDF currently has no public dense-output
-evaluator: interior values were checked against separate Rust solves at the
-same times, not against a Rust interpolation implementation. These are explicit
-scope boundaries rather than unresolved controller mismatches. The full
+features with independent tests. The opt-in sample API now uses the native
+Nordsieck evaluator; it is separately checked against the analytic decay
+solution and verifies unchanged accepted trajectories and RHS/Jacobian counts.
+The full
 post-fix release matrix should still be rerun before treating the broader BDF
 release campaign as completely green.

@@ -163,6 +163,33 @@ impl Lsode2NordsieckHistory {
         Ok(())
     }
 
+    /// Evaluate the stored Nordsieck polynomial at a dimensionless offset
+    /// from its expansion point. `out` is caller-owned to keep dense sampling
+    /// allocation-free.
+    pub fn evaluate_scaled_offset_into(
+        &self,
+        order: usize,
+        scaled_offset: f64,
+        out: &mut [f64],
+    ) -> Result<(), Lsode2HistoryError> {
+        self.check_order(order)?;
+        if out.len() != self.n {
+            return Err(Lsode2HistoryError::DimensionMismatch {
+                expected: self.n,
+                actual: out.len(),
+            });
+        }
+
+        out.copy_from_slice(self.col(order)?);
+        for derivative_order in (0..order).rev() {
+            let coefficients = self.col(derivative_order)?;
+            for (value, coefficient) in out.iter_mut().zip(coefficients) {
+                *value = *value * scaled_offset + coefficient;
+            }
+        }
+        Ok(())
+    }
+
     fn check_order(&self, order: usize) -> Result<(), Lsode2HistoryError> {
         if order > self.max_order {
             return Err(Lsode2HistoryError::InvalidOrder {

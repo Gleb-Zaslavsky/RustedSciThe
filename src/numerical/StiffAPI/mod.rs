@@ -33,6 +33,12 @@ use crate::numerical::Radau::api::{
     RadauTelemetryReport,
 };
 use crate::numerical::SolverTelemetryMode;
+pub use crate::numerical::ivp_constraints::IvpStateBounds;
+pub use crate::numerical::ivp_events::{
+    IvpEventConfigError, IvpEventDefinition, IvpEventDirection, IvpEventEvaluationError,
+    IvpEventEvaluatorBackend, IvpEventLocalizationError, IvpEventMonitor, IvpEventOccurrence,
+    IvpEventOptions,
+};
 use crate::numerical::ivp_parameter_loop::{
     IvpParameterLoopPoint, IvpParameterLoopSolution, run_ordered,
 };
@@ -144,6 +150,8 @@ pub struct PreparedRadau {
     solver: RadauSolver,
     initial_state: Vec<f64>,
     parameters: Vec<f64>,
+    state_bounds: Option<IvpStateBounds>,
+    events: Option<IvpEventMonitor>,
 }
 
 impl PreparedRadau {
@@ -153,6 +161,38 @@ impl PreparedRadau {
 
     pub fn solver_mut(&mut self) -> &mut RadauSolver {
         &mut self.solver
+    }
+
+    /// Event occurrences from the latest event-enabled Radau attempt.
+    /// Returns `None` when no event monitor is configured.
+    pub fn event_occurrences(&self) -> Option<&[IvpEventOccurrence]> {
+        self.events.as_ref().map(IvpEventMonitor::occurrences)
+    }
+}
+
+fn solve_prepared_radau_values(
+    solver: &mut RadauSolver,
+    bounds: Option<&IvpStateBounds>,
+    events: Option<&mut IvpEventMonitor>,
+    initial_state: &[f64],
+    parameters: &[f64],
+) -> Result<RadauSolution, RadauError> {
+    match (bounds, events) {
+        (Some(bounds), Some(events)) => solver.try_solve_with_prepared_events_and_state_bounds(
+            initial_state,
+            parameters,
+            events,
+            bounds,
+        ),
+        (None, Some(events)) => {
+            solver.try_solve_with_prepared_events(initial_state, parameters, events)
+        }
+        (Some(bounds), None) => solver.try_solve_with_parameter_values_and_state_bounds(
+            initial_state,
+            parameters,
+            bounds,
+        ),
+        (None, None) => solver.try_solve_with_parameter_values(initial_state, parameters),
     }
 }
 
@@ -181,6 +221,43 @@ pub enum StiffSolveError {
     Lsode2(Lsode2Error),
 }
 
+/// Route validation failure when preparing optional IVP event expressions.
+#[derive(Debug)]
+pub enum StiffEventSetupError {
+    Unsupported { solver: StiffSolverKind },
+    Bdf(BdfSolveError),
+    BackwardEuler(BeError),
+    Radau(RadauError),
+    Lsode2(Lsode2Error),
+}
+
+impl fmt::Display for StiffEventSetupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unsupported { solver } => write!(
+                f,
+                "IVP events are not yet supported by the {solver:?} StiffAPI route"
+            ),
+            Self::BackwardEuler(error) => error.fmt(f),
+            Self::Bdf(error) => error.fmt(f),
+            Self::Radau(error) => error.fmt(f),
+            Self::Lsode2(error) => error.fmt(f),
+        }
+    }
+}
+
+impl Error for StiffEventSetupError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Bdf(error) => Some(error),
+            Self::BackwardEuler(error) => Some(error),
+            Self::Radau(error) => Some(error),
+            Self::Lsode2(error) => Some(error),
+            Self::Unsupported { .. } => None,
+        }
+    }
+}
+
 /// Failure from the opt-in cancellation dispatch on the common stiff facade.
 #[derive(Debug)]
 pub enum StiffCancellationError {
@@ -188,7 +265,14 @@ pub enum StiffCancellationError {
     Radau(RadauCancellationError),
     BackwardEuler(BeError),
     Lsode2(Lsode2Error),
-    Unsupported { solver: &'static str },
+    /// The token was already requested before a transactional candidate was
+    /// applied to the prepared native route.
+    BeforeStart {
+        solver: StiffSolverKind,
+    },
+    Unsupported {
+        solver: &'static str,
+    },
 }
 
 static NEXT_STIFF_SOLVE_ID: AtomicU64 = AtomicU64::new(1);
@@ -259,8 +343,19 @@ impl StiffSolveAttemptReport {
         &self,
         token: &CancellationToken,
     ) -> StiffCancellationDisposition {
-        if matches!(&self.result, Err(StiffAttemptError::Cancelled(_))) {
+        if matches!(
+            &self.result,
+            Err(StiffAttemptError::Cancelled(error)) if cancellation_error_was_observed(error)
+        ) {
             return StiffCancellationDisposition::ObservedBySolver;
+        }
+        if matches!(
+            &self.result,
+            Err(StiffAttemptError::Cancelled(
+                StiffCancellationError::BeforeStart { .. }
+            ))
+        ) {
+            return StiffCancellationDisposition::CancelledBeforeStart;
         }
         match token.requested_at() {
             None => StiffCancellationDisposition::NotRequested,
@@ -397,9 +492,15 @@ fn callback_failure_diagnostic(error: &StiffSolveError) -> Option<StiffCallbackF
         BeError::Newton(_)
         | BeError::GeneratedBackend(_)
         | BeError::InvalidConfiguration(_)
+        | BeError::StateBoundsConfiguration(_)
+        | BeError::StateBoundViolation(_)
+        | BeError::EventConfiguration(_)
+        | BeError::EventEvaluation(_)
+        | BeError::EventScan(_)
         | BeError::StepUnderflow { .. }
         | BeError::StepLimit { .. }
-        | BeError::Cancelled { .. } => None,
+        | BeError::Cancelled { .. }
+        | BeError::Sampling(_) => None,
     };
 
     match error {
@@ -447,6 +548,7 @@ fn callback_failure_diagnostic(error: &StiffSolveError) -> Option<StiffCallbackF
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StiffCancellationDisposition {
     NotRequested,
+    CancelledBeforeStart,
     ObservedBySolver,
     CompletedBeforeRequest,
     RequestedButNotObserved,
@@ -499,6 +601,54 @@ pub struct StiffSolveAttemptReportWithTelemetryDelta {
     pub lsode2_delta: Option<StiffLsode2AttemptTelemetryDelta>,
 }
 
+/// Attempt report that binds localized event occurrences to the same
+/// `solve_id` without changing the existing public report layout.
+#[derive(Debug)]
+pub struct StiffEventSolveAttemptReport {
+    pub report: StiffSolveAttemptReport,
+    /// Present only when the numerical attempt completed successfully.
+    pub termination: Option<StiffAttemptTermination>,
+    /// `Some` when this route has an event monitor configured, even if no
+    /// event was crossed during the attempt.
+    pub event_occurrences: Option<Vec<IvpEventOccurrence>>,
+}
+
+/// Shared successful stop reason for event-aware and transactional IVP reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StiffAttemptTermination {
+    TimeBoundReached,
+    TerminalEvent,
+}
+
+/// Attempt report produced by [`StiffSegmentSession`]. Successful output is
+/// moved into the session's committed slot; failed output is diagnostic-only.
+#[derive(Debug)]
+pub struct StiffSegmentAttemptReport {
+    pub solve_id: u64,
+    pub result: Result<(), StiffAttemptError>,
+    pub completed_at: std::time::Instant,
+    pub cancellation: StiffCancellationDisposition,
+    /// Present only when a candidate segment completed successfully.
+    pub termination: Option<StiffAttemptTermination>,
+    pub telemetry: Option<StiffAttemptTelemetry>,
+    pub partial_trajectory: Option<StiffDiagnosticTrajectory>,
+    /// Attempt-scoped occurrences; never aliases the last committed events.
+    pub event_occurrences: Option<Vec<IvpEventOccurrence>>,
+}
+
+/// Opt-in transactional owner for repeated IVP segments on one prepared
+/// callback/AOT route. Failed candidates do not replace the committed output
+/// or parameter vector. Native multistep history is intentionally restarted,
+/// not rolled back bit-for-bit.
+pub struct StiffSegmentSession {
+    prepared: PreparedStiffSolver,
+    committed_time: f64,
+    committed_state: DVector<f64>,
+    committed_parameters: DVector<f64>,
+    committed_solution: Option<IvpParameterLoopSolution>,
+    committed_events: Option<Vec<IvpEventOccurrence>>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StiffTelemetryScope {
     Attempt,
@@ -540,6 +690,12 @@ impl fmt::Display for StiffCancellationError {
                 write!(f, "Backward Euler cancellation-aware solve failed: {error}")
             }
             Self::Lsode2(error) => write!(f, "LSODE2 cancellation-aware solve failed: {error}"),
+            Self::BeforeStart { solver } => {
+                write!(
+                    f,
+                    "{solver:?} segment cancelled before candidate state was applied"
+                )
+            }
             Self::Unsupported { solver } => {
                 write!(
                     f,
@@ -557,7 +713,257 @@ impl Error for StiffCancellationError {
             Self::Radau(error) => Some(error),
             Self::BackwardEuler(error) => Some(error),
             Self::Lsode2(error) => Some(error),
+            Self::BeforeStart { .. } => None,
             Self::Unsupported { .. } => None,
+        }
+    }
+}
+
+fn cancellation_error_was_observed(error: &StiffCancellationError) -> bool {
+    match error {
+        StiffCancellationError::Bdf(BdfSolveError::Cancelled { .. })
+        | StiffCancellationError::BackwardEuler(BeError::Cancelled { .. })
+        | StiffCancellationError::Radau(RadauCancellationError::Cancelled { .. })
+        | StiffCancellationError::Lsode2(Lsode2Error::Cancelled { .. }) => true,
+        StiffCancellationError::Bdf(_)
+        | StiffCancellationError::BackwardEuler(_)
+        | StiffCancellationError::Radau(RadauCancellationError::Solver(_))
+        | StiffCancellationError::Lsode2(_)
+        | StiffCancellationError::BeforeStart { .. }
+        | StiffCancellationError::Unsupported { .. } => false,
+    }
+}
+
+impl StiffSegmentSession {
+    /// Takes ownership of a prepared solver and the seed point for its first
+    /// segment. The complete parameter vector is retained as the committed
+    /// binding until a candidate segment succeeds.
+    pub fn new(
+        prepared: PreparedStiffSolver,
+        initial_time: f64,
+        initial_state: DVector<f64>,
+        parameter_values: DVector<f64>,
+    ) -> Result<Self, StiffRestartError> {
+        let solver = prepared.kind();
+        if !initial_time.is_finite() {
+            return Err(StiffRestartError::InvalidInterval { solver });
+        }
+        if initial_state.is_empty() || initial_state.iter().any(|value| !value.is_finite()) {
+            return Err(StiffRestartError::InvalidInitialState { solver });
+        }
+        Ok(Self {
+            prepared,
+            committed_time: initial_time,
+            committed_state: initial_state,
+            committed_parameters: parameter_values,
+            committed_solution: None,
+            committed_events: None,
+        })
+    }
+
+    pub fn solver_kind(&self) -> StiffSolverKind {
+        self.prepared.kind()
+    }
+
+    pub fn try_set_events(
+        &mut self,
+        definitions: Vec<IvpEventDefinition>,
+        options: IvpEventOptions,
+    ) -> Result<(), StiffEventSetupError> {
+        self.prepared.try_set_events(definitions, options)
+    }
+
+    pub fn clear_events(&mut self) {
+        self.prepared.clear_events();
+    }
+
+    /// Last successfully committed trajectory. It remains unchanged after a
+    /// failed/cancelled candidate. The first successful segment is moved here
+    /// without retaining a duplicate of its native trajectory buffers.
+    pub fn last_committed_solution(&self) -> Option<&IvpParameterLoopSolution> {
+        self.committed_solution.as_ref()
+    }
+
+    pub fn committed_parameter_values(&self) -> &DVector<f64> {
+        &self.committed_parameters
+    }
+
+    pub fn committed_event_occurrences(&self) -> Option<&[IvpEventOccurrence]> {
+        self.committed_events.as_deref()
+    }
+
+    /// Starts a fresh candidate segment from the last committed endpoint using
+    /// a complete candidate parameter vector. Only successful completion
+    /// atomically publishes the candidate output, binding and event history.
+    pub fn try_advance(
+        &mut self,
+        t_bound: f64,
+        parameter_values: DVector<f64>,
+        cancellation: Option<CancellationToken>,
+    ) -> StiffSegmentAttemptReport {
+        let solve_id = NEXT_STIFF_SOLVE_ID.fetch_add(1, Ordering::Relaxed);
+        if cancellation
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            let completed_at = std::time::Instant::now();
+            let event_occurrences = self.prepared.event_occurrences().map(|_| Vec::new());
+            return StiffSegmentAttemptReport {
+                solve_id,
+                result: Err(StiffAttemptError::Cancelled(
+                    StiffCancellationError::BeforeStart {
+                        solver: self.prepared.kind(),
+                    },
+                )),
+                completed_at,
+                cancellation: StiffCancellationDisposition::CancelledBeforeStart,
+                termination: None,
+                telemetry: None,
+                partial_trajectory: None,
+                event_occurrences,
+            };
+        }
+
+        let (attempt, started) = self.prepared.run_transaction_candidate(
+            solve_id,
+            self.committed_time,
+            &self.committed_state,
+            t_bound,
+            &parameter_values,
+            cancellation,
+        );
+        let candidate_events = started
+            .then(|| {
+                self.prepared
+                    .event_occurrences()
+                    .map(<[IvpEventOccurrence]>::to_vec)
+            })
+            .flatten();
+        let StiffSolveAttemptReport {
+            solve_id,
+            result,
+            completed_at,
+            cancellation_at_return,
+            telemetry,
+            partial_trajectory,
+        } = attempt;
+
+        let result = match result {
+            Ok(outcome) => match take_transaction_output(&mut self.prepared, outcome) {
+                Ok(solution) => {
+                    if let (Some(time), Some(state)) = solution.terminal_point() {
+                        self.committed_time = time;
+                        self.committed_state = state;
+                        self.committed_parameters = parameter_values;
+                        self.committed_solution = Some(solution);
+                        self.committed_events = candidate_events.clone();
+                        Ok(())
+                    } else {
+                        Err(StiffAttemptError::Solve(StiffSolveError::Restart(
+                            StiffRestartError::InvalidInitialState {
+                                solver: self.prepared.kind(),
+                            },
+                        )))
+                    }
+                }
+                Err(error) => Err(StiffAttemptError::Solve(error)),
+            },
+            Err(error) => Err(error),
+        };
+        let termination = result.is_ok().then(|| {
+            if candidate_events
+                .as_ref()
+                .is_some_and(|events| events.iter().any(|event| event.terminal))
+            {
+                StiffAttemptTermination::TerminalEvent
+            } else {
+                StiffAttemptTermination::TimeBoundReached
+            }
+        });
+
+        StiffSegmentAttemptReport {
+            solve_id,
+            result,
+            completed_at,
+            cancellation: cancellation_at_return,
+            termination,
+            telemetry,
+            partial_trajectory,
+            event_occurrences: candidate_events,
+        }
+    }
+
+    /// Retries from the last committed endpoint with its committed parameter
+    /// binding. Native method history is rebuilt from that point.
+    pub fn retry_committed(
+        &mut self,
+        t_bound: f64,
+        cancellation: Option<CancellationToken>,
+    ) -> StiffSegmentAttemptReport {
+        self.try_advance(t_bound, self.committed_parameters.clone(), cancellation)
+    }
+}
+
+impl IvpParameterLoopSolution {
+    fn terminal_point(&self) -> (Option<f64>, Option<DVector<f64>>) {
+        if self.x_mesh.is_empty() || self.values.nrows() != self.x_mesh.len() {
+            return (None, None);
+        }
+        let row = self.values.row(self.values.nrows() - 1);
+        (
+            Some(self.x_mesh[self.x_mesh.len() - 1]),
+            Some(DVector::from_iterator(row.len(), row.iter().copied())),
+        )
+    }
+}
+
+fn take_transaction_output(
+    prepared: &mut PreparedStiffSolver,
+    outcome: StiffSolveOutcome,
+) -> Result<IvpParameterLoopSolution, StiffSolveError> {
+    let solver_kind = prepared.kind();
+    let (x_mesh, values) = match (prepared, outcome) {
+        (PreparedStiffSolver::Bdf(solver), StiffSolveOutcome::Bdf) => solver.take_result(),
+        (PreparedStiffSolver::BackwardEuler(solver), StiffSolveOutcome::BackwardEuler) => {
+            solver.take_trajectory()
+        }
+        (PreparedStiffSolver::Lsode2(solver), StiffSolveOutcome::Lsode2(_)) => solver.take_result(),
+        (PreparedStiffSolver::Radau(_), StiffSolveOutcome::Radau(solution)) => solution
+            .output_trajectory()
+            .map_err(StiffSolveError::Radau)?,
+        (PreparedStiffSolver::Bdf(_), _)
+        | (PreparedStiffSolver::Radau(_), _)
+        | (PreparedStiffSolver::BackwardEuler(_), _)
+        | (PreparedStiffSolver::Lsode2(_), _) => {
+            return Err(StiffSolveError::Restart(
+                StiffRestartError::InvalidInitialState {
+                    solver: solver_kind,
+                },
+            ));
+        }
+    };
+    Ok(IvpParameterLoopSolution { x_mesh, values })
+}
+
+fn map_cancellation_attempt_error(error: StiffCancellationError) -> StiffAttemptError {
+    match error {
+        StiffCancellationError::Bdf(BdfSolveError::Cancelled { .. })
+        | StiffCancellationError::BackwardEuler(BeError::Cancelled { .. })
+        | StiffCancellationError::Radau(RadauCancellationError::Cancelled { .. })
+        | StiffCancellationError::Lsode2(Lsode2Error::Cancelled { .. })
+        | StiffCancellationError::BeforeStart { .. } => StiffAttemptError::Cancelled(error),
+        StiffCancellationError::Bdf(error) => StiffAttemptError::Solve(StiffSolveError::Bdf(error)),
+        StiffCancellationError::BackwardEuler(error) => {
+            StiffAttemptError::Solve(StiffSolveError::BackwardEuler(error))
+        }
+        StiffCancellationError::Radau(RadauCancellationError::Solver(error)) => {
+            StiffAttemptError::Solve(StiffSolveError::Radau(error))
+        }
+        StiffCancellationError::Lsode2(error) => {
+            StiffAttemptError::Solve(StiffSolveError::Lsode2(error))
+        }
+        StiffCancellationError::Unsupported { solver } => {
+            StiffAttemptError::Cancelled(StiffCancellationError::Unsupported { solver })
         }
     }
 }
@@ -688,6 +1094,7 @@ pub enum StiffRestartError {
         expected: usize,
         actual: usize,
     },
+    StateBoundViolation(crate::numerical::ivp_constraints::IvpStateBoundViolation),
     Bdf(BdfSolveError),
     Radau(RadauError),
     BackwardEuler(BeError),
@@ -700,6 +1107,7 @@ impl StiffRestartError {
             Self::InvalidInterval { solver }
             | Self::InvalidInitialState { solver }
             | Self::InitialStateDimension { solver, .. } => *solver,
+            Self::StateBoundViolation(_) => StiffSolverKind::Radau,
             Self::Bdf(_) => StiffSolverKind::Bdf,
             Self::Radau(_) => StiffSolverKind::Radau,
             Self::BackwardEuler(_) => StiffSolverKind::BackwardEuler,
@@ -725,6 +1133,12 @@ impl fmt::Display for StiffRestartError {
                 f,
                 "{solver:?} restart state has dimension {actual}; expected {expected}"
             ),
+            Self::StateBoundViolation(violation) => {
+                write!(
+                    f,
+                    "Radau restart state violates configured bounds: {violation}"
+                )
+            }
             Self::Bdf(error) => write!(f, "BDF restart failed: {error}"),
             Self::Radau(error) => write!(f, "Radau restart failed: {error}"),
             Self::BackwardEuler(error) => write!(f, "Backward Euler restart failed: {error}"),
@@ -740,6 +1154,7 @@ impl Error for StiffRestartError {
             Self::Radau(error) => Some(error),
             Self::BackwardEuler(error) => Some(error),
             Self::Lsode2(error) => Some(error),
+            Self::StateBoundViolation(error) => Some(error),
             Self::InvalidInterval { .. }
             | Self::InvalidInitialState { .. }
             | Self::InitialStateDimension { .. } => None,
@@ -748,6 +1163,20 @@ impl Error for StiffRestartError {
 }
 
 impl PreparedStiffSolver {
+    /// Event history when available on this prepared route.
+    pub fn event_occurrences(&self) -> Option<&[IvpEventOccurrence]> {
+        match self {
+            Self::Radau(prepared) => prepared.event_occurrences(),
+            Self::BackwardEuler(solver) => solver
+                .events_configured()
+                .then(|| solver.event_occurrences()),
+            Self::Lsode2(solver) => solver
+                .events_configured()
+                .then(|| solver.event_occurrences().unwrap_or_default()),
+            Self::Bdf(solver) => solver.event_occurrences(),
+        }
+    }
+
     /// Report which native solver was selected by the request.
     pub const fn kind(&self) -> StiffSolverKind {
         match self {
@@ -939,6 +1368,43 @@ impl PreparedStiffSolver {
     /// solver dispatch. Native results and failures remain solver-specific.
     /// On failure, this object remains available for status inspection and
     /// native restart/recovery through the typed accessors.
+    pub fn try_set_events(
+        &mut self,
+        definitions: Vec<IvpEventDefinition>,
+        options: IvpEventOptions,
+    ) -> Result<(), StiffEventSetupError> {
+        match self {
+            Self::Bdf(solver) => solver
+                .try_set_events(definitions, options)
+                .map_err(StiffEventSetupError::Bdf),
+            Self::Radau(prepared) => {
+                let events = prepared
+                    .solver
+                    .prepare_events(definitions, options)
+                    .map_err(StiffEventSetupError::Radau)?;
+                prepared.events = Some(events);
+                Ok(())
+            }
+            Self::BackwardEuler(solver) => solver
+                .try_set_events(definitions, options)
+                .map_err(StiffEventSetupError::BackwardEuler),
+            Self::Lsode2(solver) => solver
+                .try_set_events(definitions, options)
+                .map_err(StiffEventSetupError::Lsode2),
+        }
+    }
+
+    /// Disables configured events for routes where they are currently
+    /// supported. This does not change the prepared IVP model.
+    pub fn clear_events(&mut self) {
+        match self {
+            Self::Bdf(solver) => solver.clear_events(),
+            Self::Radau(prepared) => prepared.events = None,
+            Self::BackwardEuler(solver) => solver.clear_events(),
+            Self::Lsode2(solver) => solver.clear_events(),
+        }
+    }
+
     pub fn try_solve(&mut self) -> Result<StiffSolveOutcome, StiffSolveError> {
         match self {
             Self::Bdf(solver) => {
@@ -946,10 +1412,14 @@ impl PreparedStiffSolver {
                 Ok(StiffSolveOutcome::Bdf)
             }
             Self::Radau(prepared) => {
-                let solution = prepared
-                    .solver
-                    .try_solve_with_parameter_values(&prepared.initial_state, &prepared.parameters)
-                    .map_err(StiffSolveError::Radau)?;
+                let solution = solve_prepared_radau_values(
+                    &mut prepared.solver,
+                    prepared.state_bounds.as_ref(),
+                    prepared.events.as_mut(),
+                    &prepared.initial_state,
+                    &prepared.parameters,
+                )
+                .map_err(StiffSolveError::Radau)?;
                 Ok(StiffSolveOutcome::Radau(solution))
             }
             Self::BackwardEuler(solver) => {
@@ -981,15 +1451,43 @@ impl PreparedStiffSolver {
                 .try_solve_with_cancellation_token(cancellation)
                 .map(|()| StiffSolveOutcome::BackwardEuler)
                 .map_err(StiffCancellationError::BackwardEuler),
-            Self::Radau(prepared) => prepared
-                .solver
-                .try_solve_with_cancellation_token(
-                    &prepared.initial_state,
-                    &prepared.parameters,
-                    &cancellation,
-                )
-                .map(StiffSolveOutcome::Radau)
-                .map_err(StiffCancellationError::Radau),
+            Self::Radau(prepared) => {
+                let result = match (&prepared.state_bounds, &mut prepared.events) {
+                    (Some(bounds), Some(events)) => prepared
+                        .solver
+                        .try_solve_with_prepared_events_and_state_bounds_and_cancellation(
+                            &prepared.initial_state,
+                            &prepared.parameters,
+                            events,
+                            bounds,
+                            &cancellation,
+                        ),
+                    (None, Some(events)) => prepared
+                        .solver
+                        .try_solve_with_prepared_events_and_cancellation(
+                            &prepared.initial_state,
+                            &prepared.parameters,
+                            events,
+                            &cancellation,
+                        ),
+                    (Some(bounds), None) => prepared
+                        .solver
+                        .try_solve_with_cancellation_and_state_bounds(
+                            &prepared.initial_state,
+                            &prepared.parameters,
+                            bounds,
+                            &cancellation,
+                        ),
+                    (None, None) => prepared.solver.try_solve_with_cancellation_token(
+                        &prepared.initial_state,
+                        &prepared.parameters,
+                        &cancellation,
+                    ),
+                };
+                result
+                    .map(StiffSolveOutcome::Radau)
+                    .map_err(StiffCancellationError::Radau)
+            }
             Self::Lsode2(solver) => solver
                 .solve_with_cancellation_token(&cancellation)
                 .map(|()| StiffSolveOutcome::Lsode2(solver.summary()))
@@ -1009,13 +1507,44 @@ impl PreparedStiffSolver {
         let solve_id = NEXT_STIFF_SOLVE_ID.fetch_add(1, Ordering::Relaxed);
         let token_for_report = cancellation.clone();
         let result = match cancellation {
-            Some(token) => self
-                .try_solve_with_cancellation_token(token)
-                .map_err(StiffAttemptError::Cancelled),
+            Some(token) => match self.try_solve_with_cancellation_token(token) {
+                Ok(outcome) => Ok(outcome),
+                Err(error @ StiffCancellationError::Bdf(BdfSolveError::Cancelled { .. }))
+                | Err(error @ StiffCancellationError::BackwardEuler(BeError::Cancelled { .. }))
+                | Err(
+                    error @ StiffCancellationError::Radau(RadauCancellationError::Cancelled {
+                        ..
+                    }),
+                )
+                | Err(error @ StiffCancellationError::Lsode2(Lsode2Error::Cancelled { .. })) => {
+                    Err(StiffAttemptError::Cancelled(error))
+                }
+                Err(StiffCancellationError::Bdf(error)) => {
+                    Err(StiffAttemptError::Solve(StiffSolveError::Bdf(error)))
+                }
+                Err(StiffCancellationError::BackwardEuler(error)) => Err(StiffAttemptError::Solve(
+                    StiffSolveError::BackwardEuler(error),
+                )),
+                Err(StiffCancellationError::Radau(RadauCancellationError::Solver(error))) => {
+                    Err(StiffAttemptError::Solve(StiffSolveError::Radau(error)))
+                }
+                Err(StiffCancellationError::Lsode2(error)) => {
+                    Err(StiffAttemptError::Solve(StiffSolveError::Lsode2(error)))
+                }
+                Err(error @ StiffCancellationError::Unsupported { .. }) => {
+                    Err(StiffAttemptError::Cancelled(error))
+                }
+                Err(error @ StiffCancellationError::BeforeStart { .. }) => {
+                    Err(StiffAttemptError::Cancelled(error))
+                }
+            },
             None => self.try_solve().map_err(StiffAttemptError::Solve),
         };
         let completed_at = std::time::Instant::now();
-        let observed = matches!(&result, Err(StiffAttemptError::Cancelled(_)));
+        let observed = matches!(
+            &result,
+            Err(StiffAttemptError::Cancelled(error)) if cancellation_error_was_observed(error)
+        );
         let disposition = match token_for_report.and_then(|token| token.requested_at()) {
             None if !observed => StiffCancellationDisposition::NotRequested,
             _ if observed => StiffCancellationDisposition::ObservedBySolver,
@@ -1026,6 +1555,88 @@ impl PreparedStiffSolver {
             None => StiffCancellationDisposition::NotRequested,
         };
         self.finish_attempt_report(solve_id, result, completed_at, disposition)
+    }
+
+    /// Event-aware variant of the opt-in attempt report. Event occurrences
+    /// are copied only for this explicit reporting call and are associated
+    /// with the nested report's `solve_id`.
+    pub fn try_solve_with_events_report(
+        &mut self,
+        cancellation: Option<CancellationToken>,
+    ) -> StiffEventSolveAttemptReport {
+        match self {
+            Self::Bdf(solver) => solver.reset_event_attempt(),
+            Self::Radau(prepared) => {
+                if let Some(events) = &mut prepared.events {
+                    events.reset_attempt();
+                }
+            }
+            Self::BackwardEuler(solver) => {
+                solver.reset_event_attempt();
+            }
+            Self::Lsode2(_) => {}
+        }
+        let report = self.try_solve_with_report(cancellation);
+        let event_occurrences = self
+            .event_occurrences()
+            .map(|occurrences| occurrences.to_vec());
+        let termination = report.result.is_ok().then(|| {
+            if event_occurrences
+                .as_ref()
+                .is_some_and(|events| events.iter().any(|event| event.terminal))
+            {
+                StiffAttemptTermination::TerminalEvent
+            } else {
+                StiffAttemptTermination::TimeBoundReached
+            }
+        });
+        StiffEventSolveAttemptReport {
+            report,
+            termination,
+            event_occurrences,
+        }
+    }
+
+    /// Attempt-scoped report for a parameter-rebound interval segment.
+    /// Event occurrences are copied at the report boundary and share its
+    /// `solve_id`; ordinary solve methods retain their no-report behavior.
+    pub fn try_solve_with_parameter_values_in_interval_and_events_report(
+        &mut self,
+        t0: f64,
+        y0: DVector<f64>,
+        t_bound: f64,
+        values: DVector<f64>,
+    ) -> StiffEventSolveAttemptReport {
+        match self {
+            Self::Bdf(solver) => solver.reset_event_attempt(),
+            Self::Radau(prepared) => {
+                if let Some(events) = &mut prepared.events {
+                    events.reset_attempt();
+                }
+            }
+            Self::BackwardEuler(solver) => solver.reset_event_attempt(),
+            Self::Lsode2(_) => {}
+        }
+        let report =
+            self.try_solve_with_parameter_values_in_interval_report(t0, y0, t_bound, values);
+        let event_occurrences = self
+            .event_occurrences()
+            .map(|occurrences| occurrences.to_vec());
+        let termination = report.result.is_ok().then(|| {
+            if event_occurrences
+                .as_ref()
+                .is_some_and(|events| events.iter().any(|event| event.terminal))
+            {
+                StiffAttemptTermination::TerminalEvent
+            } else {
+                StiffAttemptTermination::TimeBoundReached
+            }
+        });
+        StiffEventSolveAttemptReport {
+            report,
+            termination,
+            event_occurrences,
+        }
     }
 
     /// Run one reportable solve and additionally compute LSODE2 telemetry
@@ -1177,6 +1788,152 @@ impl PreparedStiffSolver {
         }
     }
 
+    fn run_transaction_candidate(
+        &mut self,
+        solve_id: u64,
+        t0: f64,
+        y0: &DVector<f64>,
+        t_bound: f64,
+        values: &DVector<f64>,
+        cancellation: Option<CancellationToken>,
+    ) -> (StiffSolveAttemptReport, bool) {
+        let token_for_report = cancellation.clone();
+        let setup: Result<(), StiffSolveError> = match self {
+            Self::Bdf(solver) => solver
+                .set_parameter_values(values.clone())
+                .map_err(|error| StiffSolveError::Bdf(BdfSolveError::Backend(error)))
+                .and_then(|()| {
+                    solver
+                        .try_restart_with_initial_state(t0, y0.clone(), t_bound)
+                        .map_err(StiffSolveError::Bdf)
+                }),
+            Self::BackwardEuler(solver) => solver
+                .try_set_parameter_values(values.clone())
+                .map_err(StiffSolveError::BackwardEuler)
+                .and_then(|()| {
+                    solver
+                        .try_restart_with_initial_state(t0, y0.clone(), t_bound)
+                        .map_err(StiffSolveError::BackwardEuler)
+                }),
+            Self::Lsode2(solver) => solver
+                .set_parameter_values(values.clone())
+                .map_err(StiffSolveError::Lsode2)
+                .and_then(|()| {
+                    solver
+                        .try_restart_with_initial_state(t0, y0.clone(), t_bound)
+                        .map_err(StiffSolveError::Lsode2)
+                }),
+            Self::Radau(_) => Ok(()),
+        };
+        if let Err(error) = setup {
+            let result = Err(StiffAttemptError::Solve(error));
+            return (
+                StiffSolveAttemptReport {
+                    solve_id,
+                    result,
+                    completed_at: std::time::Instant::now(),
+                    cancellation_at_return: StiffCancellationDisposition::NotRequested,
+                    telemetry: None,
+                    partial_trajectory: None,
+                },
+                false,
+            );
+        }
+
+        let result = match self {
+            Self::Radau(prepared) => {
+                let state = y0.as_slice();
+                let parameters = values.as_slice();
+                let solved = if let Some(token) = cancellation.as_ref() {
+                    match (&prepared.state_bounds, &mut prepared.events) {
+                        (Some(bounds), Some(events)) => prepared.solver
+                            .try_solve_with_prepared_events_and_state_bounds_and_cancellation_in_interval(
+                                t0, state, t_bound, parameters, events, bounds, token,
+                            ),
+                        (None, Some(events)) => prepared.solver
+                            .try_solve_with_prepared_events_and_cancellation_in_interval(
+                                t0, state, t_bound, parameters, events, token,
+                            ),
+                        (Some(bounds), None) => prepared.solver
+                            .try_solve_with_cancellation_and_state_bounds_in_interval(
+                                t0, state, t_bound, parameters, bounds, token,
+                            ),
+                        (None, None) => prepared.solver.try_solve_with_cancellation_in_interval(
+                            t0, state, t_bound, parameters, token,
+                        ),
+                    }
+                } else if let Some(events) = prepared.events.as_mut() {
+                    match prepared.state_bounds.as_ref() {
+                        Some(bounds) => prepared
+                            .solver
+                            .try_solve_with_prepared_events_and_state_bounds_in_interval(
+                                t0, state, t_bound, parameters, events, bounds,
+                            )
+                            .map_err(RadauCancellationError::Solver),
+                        None => prepared
+                            .solver
+                            .try_solve_with_prepared_events_in_interval(
+                                t0, state, t_bound, parameters, events,
+                            )
+                            .map_err(RadauCancellationError::Solver),
+                    }
+                } else {
+                    match prepared.state_bounds.as_ref() {
+                        Some(bounds) => prepared
+                            .solver
+                            .try_solve_with_parameter_values_and_state_bounds_in_interval(
+                                t0, state, t_bound, parameters, bounds,
+                            )
+                            .map_err(RadauCancellationError::Solver),
+                        None => prepared
+                            .solver
+                            .try_solve_with_parameter_values_in_interval(
+                                t0, state, t_bound, parameters,
+                            )
+                            .map_err(RadauCancellationError::Solver),
+                    }
+                };
+                match solved {
+                    Ok(solution) => Ok(StiffSolveOutcome::Radau(solution)),
+                    Err(error @ RadauCancellationError::Cancelled { .. }) => Err(
+                        StiffAttemptError::Cancelled(StiffCancellationError::Radau(error)),
+                    ),
+                    Err(RadauCancellationError::Solver(error)) => {
+                        Err(StiffAttemptError::Solve(StiffSolveError::Radau(error)))
+                    }
+                }
+            }
+            _ => match cancellation {
+                Some(token) => match self.try_solve_with_cancellation_token(token) {
+                    Ok(outcome) => Ok(outcome),
+                    Err(error) => Err(map_cancellation_attempt_error(error)),
+                },
+                None => self.try_solve().map_err(StiffAttemptError::Solve),
+            },
+        };
+        let completed_at = std::time::Instant::now();
+        let disposition = match token_for_report.and_then(|token| token.requested_at()) {
+            None => StiffCancellationDisposition::NotRequested,
+            Some(_)
+                if matches!(
+                    &result,
+                    Err(StiffAttemptError::Cancelled(error))
+                        if cancellation_error_was_observed(error)
+                ) =>
+            {
+                StiffCancellationDisposition::ObservedBySolver
+            }
+            Some(requested_at) if requested_at > completed_at => {
+                StiffCancellationDisposition::CompletedBeforeRequest
+            }
+            Some(_) => StiffCancellationDisposition::RequestedButNotObserved,
+        };
+        (
+            self.finish_attempt_report(solve_id, result, completed_at, disposition),
+            true,
+        )
+    }
+
     fn diagnostic_trajectory(
         &self,
         solve_id: u64,
@@ -1313,11 +2070,20 @@ impl PreparedStiffSolver {
                 .map(|()| StiffSolveOutcome::Bdf)
                 .map_err(StiffSolveError::Bdf),
             Self::Radau(prepared) => {
-                prepared.initial_state = y0.iter().copied().collect();
-                prepared.parameters = values.iter().copied().collect();
-                prepared
-                    .solver
-                    .try_solve_with_parameter_values(&prepared.initial_state, &prepared.parameters)
+                let candidate_state = y0.iter().copied().collect::<Vec<_>>();
+                let candidate_parameters = values.iter().copied().collect::<Vec<_>>();
+                let solution = solve_prepared_radau_values(
+                    &mut prepared.solver,
+                    prepared.state_bounds.as_ref(),
+                    prepared.events.as_mut(),
+                    &candidate_state,
+                    &candidate_parameters,
+                );
+                if solution.is_ok() {
+                    prepared.initial_state = candidate_state;
+                    prepared.parameters = candidate_parameters;
+                }
+                solution
                     .map(StiffSolveOutcome::Radau)
                     .map_err(StiffSolveError::Radau)
             }
@@ -1417,16 +2183,55 @@ impl PreparedStiffSolver {
                 .map(|()| StiffSolveOutcome::Bdf)
                 .map_err(StiffSolveError::Bdf),
             Self::Radau(prepared) => {
-                prepared.initial_state = y0.iter().copied().collect();
-                prepared.parameters = values.iter().copied().collect();
-                prepared
-                    .solver
-                    .try_solve_with_parameter_values_in_interval(
-                        t0,
-                        &prepared.initial_state,
-                        t_bound,
-                        &prepared.parameters,
-                    )
+                let candidate_state = y0.iter().copied().collect::<Vec<_>>();
+                let candidate_parameters = values.iter().copied().collect::<Vec<_>>();
+                let solution = if prepared.events.is_some() {
+                    match (prepared.state_bounds.as_ref(), prepared.events.as_mut()) {
+                        (Some(bounds), Some(events)) => prepared
+                            .solver
+                            .try_solve_with_prepared_events_and_state_bounds_in_interval(
+                                t0,
+                                &candidate_state,
+                                t_bound,
+                                &candidate_parameters,
+                                events,
+                                bounds,
+                            ),
+                        (None, Some(events)) => {
+                            prepared.solver.try_solve_with_prepared_events_in_interval(
+                                t0,
+                                &candidate_state,
+                                t_bound,
+                                &candidate_parameters,
+                                events,
+                            )
+                        }
+                        (_, None) => unreachable!("event branch requires a monitor"),
+                    }
+                } else {
+                    match &prepared.state_bounds {
+                        Some(bounds) => prepared
+                            .solver
+                            .try_solve_with_parameter_values_and_state_bounds_in_interval(
+                                t0,
+                                &candidate_state,
+                                t_bound,
+                                &candidate_parameters,
+                                bounds,
+                            ),
+                        None => prepared.solver.try_solve_with_parameter_values_in_interval(
+                            t0,
+                            &candidate_state,
+                            t_bound,
+                            &candidate_parameters,
+                        ),
+                    }
+                };
+                if solution.is_ok() {
+                    prepared.initial_state = candidate_state;
+                    prepared.parameters = candidate_parameters;
+                }
+                solution
                     .map(StiffSolveOutcome::Radau)
                     .map_err(StiffSolveError::Radau)
             }
@@ -1494,10 +2299,18 @@ impl PreparedStiffSolver {
                         },
                     ));
                 }
-                prepared.initial_state = y0.iter().copied().collect();
-                prepared
-                    .solver
-                    .try_solve_with_parameter_values(&prepared.initial_state, &prepared.parameters)
+                let candidate_state = y0.iter().copied().collect::<Vec<_>>();
+                let solution = solve_prepared_radau_values(
+                    &mut prepared.solver,
+                    prepared.state_bounds.as_ref(),
+                    prepared.events.as_mut(),
+                    &candidate_state,
+                    &prepared.parameters,
+                );
+                if solution.is_ok() {
+                    prepared.initial_state = candidate_state;
+                }
+                solution
                     .map(StiffSolveOutcome::Radau)
                     .map_err(StiffSolveError::Radau)
             }
@@ -1531,6 +2344,11 @@ impl PreparedStiffSolver {
                         expected: prepared.initial_state.len(),
                         actual: y0.len(),
                     });
+                }
+                if let Some(bounds) = &prepared.state_bounds {
+                    if let Some(violation) = bounds.violation(t0, y0.as_slice()) {
+                        return Err(StiffRestartError::StateBoundViolation(violation));
+                    }
                 }
                 prepared
                     .solver
@@ -1891,25 +2709,67 @@ impl StiffSolverRequest {
         self,
         preset: Option<&StiffPreset>,
     ) -> Result<PreparedStiffSolver, StiffApiError> {
+        self.prepare_with_optional_state_bounds(preset, None)
+    }
+
+    /// Apply a common hard-state-bounds policy before the selected solver's
+    /// first numerical callback. Bounds reject invalid states; they never clip
+    /// or project them. The original request and ordinary `prepare` contract
+    /// remain unchanged when this method is not used.
+    pub fn prepare_with_state_bounds(
+        self,
+        preset: Option<&StiffPreset>,
+        bounds: IvpStateBounds,
+    ) -> Result<PreparedStiffSolver, StiffApiError> {
+        let state_bounds = (!bounds.is_unbounded()).then_some(bounds);
+        self.prepare_with_optional_state_bounds(preset, state_bounds)
+    }
+
+    fn prepare_with_optional_state_bounds(
+        self,
+        preset: Option<&StiffPreset>,
+        state_bounds: Option<IvpStateBounds>,
+    ) -> Result<PreparedStiffSolver, StiffApiError> {
         match self {
-            Self::Bdf { options } => prepare_bdf(options, preset).map(PreparedStiffSolver::Bdf),
+            Self::Bdf { options } => prepare_bdf_with_state_bounds(options, preset, state_bounds)
+                .map(PreparedStiffSolver::Bdf),
             Self::Radau {
                 problem,
                 config,
                 initial_state,
                 parameters,
-            } => prepare_radau(problem, config, preset).map(|solver| {
-                PreparedStiffSolver::Radau(PreparedRadau {
-                    solver,
-                    initial_state,
-                    parameters,
+            } => {
+                if let Some(bounds) = &state_bounds {
+                    validate_initial_state_bounds(
+                        StiffSolverKind::Radau,
+                        bounds,
+                        config.t0,
+                        &initial_state,
+                    )?;
+                }
+                prepare_radau(problem, config, preset).map(|solver| {
+                    PreparedStiffSolver::Radau(PreparedRadau {
+                        solver,
+                        initial_state,
+                        parameters,
+                        state_bounds,
+                        events: None,
+                    })
                 })
-            }),
+            }
             Self::BackwardEuler {
                 options,
                 equation_parameters,
                 parameter_values,
             } => {
+                if let Some(bounds) = &state_bounds {
+                    validate_initial_state_bounds(
+                        StiffSolverKind::BackwardEuler,
+                        bounds,
+                        options.t0,
+                        options.y0.as_slice(),
+                    )?;
+                }
                 let mut solver = prepare_backward_euler(options, preset)?;
                 if !equation_parameters.is_empty() {
                     let names = equation_parameters
@@ -1925,13 +2785,31 @@ impl StiffSolverRequest {
                         .try_set_parameter_values(DVector::from_vec(parameter_values))
                         .map_err(StiffApiError::BackwardEuler)?;
                 }
+                if let Some(bounds) = state_bounds {
+                    solver
+                        .try_set_state_bounds(Some(bounds))
+                        .map_err(StiffApiError::BackwardEuler)?;
+                }
                 Ok(PreparedStiffSolver::BackwardEuler(solver))
             }
             Self::Lsode2 {
                 config,
                 logging_level,
             } => {
+                if let Some(bounds) = &state_bounds {
+                    validate_initial_state_bounds(
+                        StiffSolverKind::Lsode2,
+                        bounds,
+                        config.t0,
+                        config.y0.as_slice(),
+                    )?;
+                }
                 let mut solver = prepare_lsode2(config, preset)?;
+                if let Some(bounds) = state_bounds {
+                    solver
+                        .try_set_state_bounds(Some(bounds))
+                        .map_err(StiffApiError::Lsode2)?;
+                }
                 if let Some(level) = preset.and_then(|preset| preset.logging).or(logging_level) {
                     solver.set_logging_level(level);
                 }
@@ -2982,15 +3860,36 @@ pub fn prepare_radau(
 
 /// Prepare a BDF solver through its fallible native symbolic preparation API.
 pub fn prepare_bdf(
+    options: BdfSolverOptions,
+    preset: Option<&StiffPreset>,
+) -> Result<BdfSolver, StiffApiError> {
+    prepare_bdf_with_state_bounds(options, preset, None)
+}
+
+fn prepare_bdf_with_state_bounds(
     mut options: BdfSolverOptions,
     preset: Option<&StiffPreset>,
+    state_bounds: Option<IvpStateBounds>,
 ) -> Result<BdfSolver, StiffApiError> {
     validate_state_dimension(preset, StiffSolverKind::Bdf, options.eq_system.len())?;
     validate_state_dimension(preset, StiffSolverKind::Bdf, options.y0.len())?;
+    if let Some(bounds) = &state_bounds {
+        validate_initial_state_bounds(
+            StiffSolverKind::Bdf,
+            bounds,
+            options.t0,
+            options.y0.as_slice(),
+        )?;
+    }
     if let Some(preset) = preset {
         preset.apply_bdf(&mut options)?;
     }
     let mut solver = BdfSolver::new_with_options(options);
+    if let Some(bounds) = state_bounds {
+        solver
+            .try_set_state_bounds(Some(bounds))
+            .map_err(StiffApiError::Bdf)?;
+    }
     solver
         .try_generate()
         .map_err(|error| StiffApiError::Bdf(BdfSolveError::Backend(error)))?;
@@ -3060,6 +3959,21 @@ fn validate_state_dimension(
     Ok(())
 }
 
+fn validate_initial_state_bounds(
+    solver: StiffSolverKind,
+    bounds: &IvpStateBounds,
+    time: f64,
+    state: &[f64],
+) -> Result<(), StiffApiError> {
+    bounds
+        .validate_dimension(state.len())
+        .map_err(|source| StiffApiError::StateBoundsConfiguration { solver, source })?;
+    if let Some(source) = bounds.violation(time, state) {
+        return Err(StiffApiError::InitialStateOutsideBounds { solver, source });
+    }
+    Ok(())
+}
+
 /// Typed facade failures. Native errors remain intact as source errors.
 #[derive(Debug)]
 pub enum StiffApiError {
@@ -3081,6 +3995,14 @@ pub enum StiffApiError {
         expected: usize,
         actual: usize,
     },
+    StateBoundsConfiguration {
+        solver: StiffSolverKind,
+        source: crate::numerical::ivp_constraints::IvpStateBoundsConfigError,
+    },
+    InitialStateOutsideBounds {
+        solver: StiffSolverKind,
+        source: crate::numerical::ivp_constraints::IvpStateBoundViolation,
+    },
     Radau(RadauError),
     Bdf(BdfSolveError),
     BackwardEuler(BeError),
@@ -3100,9 +4022,10 @@ impl StiffApiError {
     pub const fn solver_kind(&self) -> Option<StiffSolverKind> {
         match self {
             Self::SymbolicSubstitution { solver, .. } => Some(*solver),
-            Self::UnsupportedCapability { solver, .. } | Self::DimensionMismatch { solver, .. } => {
-                Some(*solver)
-            }
+            Self::UnsupportedCapability { solver, .. }
+            | Self::DimensionMismatch { solver, .. }
+            | Self::StateBoundsConfiguration { solver, .. }
+            | Self::InitialStateOutsideBounds { solver, .. } => Some(*solver),
             Self::SolverKindMismatch { selected, .. } => Some(*selected),
             Self::Radau(_) => Some(StiffSolverKind::Radau),
             Self::Bdf(_) => Some(StiffSolverKind::Bdf),
@@ -3119,7 +4042,9 @@ impl StiffApiError {
             Self::ConflictingPresetAxis(_)
             | Self::SolverKindMismatch { .. }
             | Self::UnsupportedCapability { .. }
-            | Self::DimensionMismatch { .. } => StiffApiErrorStage::Configuration,
+            | Self::DimensionMismatch { .. }
+            | Self::StateBoundsConfiguration { .. }
+            | Self::InitialStateOutsideBounds { .. } => StiffApiErrorStage::Configuration,
             Self::Radau(_) | Self::Bdf(_) | Self::BackwardEuler(_) | Self::Lsode2(_) => {
                 StiffApiErrorStage::Preparation
             }
@@ -3154,6 +4079,15 @@ impl fmt::Display for StiffApiError {
                 f,
                 "{solver:?} request has state dimension {actual}; preset requires {expected}"
             ),
+            Self::StateBoundsConfiguration { solver, source } => {
+                write!(f, "invalid {solver:?} state bounds: {source}")
+            }
+            Self::InitialStateOutsideBounds { solver, source } => {
+                write!(
+                    f,
+                    "{solver:?} initial state violates configured bounds: {source}"
+                )
+            }
             Self::Radau(error) => write!(f, "Radau failed: {error}"),
             Self::Bdf(error) => write!(f, "BDF failed: {error}"),
             Self::BackwardEuler(error) => write!(f, "Backward Euler failed: {error}"),
@@ -3170,6 +4104,8 @@ impl Error for StiffApiError {
             Self::Bdf(error) => Some(error),
             Self::BackwardEuler(error) => Some(error),
             Self::Lsode2(error) => Some(error),
+            Self::StateBoundsConfiguration { source, .. } => Some(source),
+            Self::InitialStateOutsideBounds { source, .. } => Some(source),
             Self::ConflictingPresetAxis(_)
             | Self::SolverKindMismatch { .. }
             | Self::UnsupportedCapability { .. }

@@ -1,5 +1,6 @@
 extern crate nalgebra as na;
 
+use crate::numerical::ivp_constraints::{IvpStateBoundViolation, IvpStateBounds};
 use na::{DMatrix, DVector};
 
 const EPS: f64 = f64::EPSILON;
@@ -222,6 +223,7 @@ pub(crate) fn scale_func_ref(
 pub enum InitialStepError {
     RhsDimension,
     NonFiniteRhs,
+    StateBoundViolation(IvpStateBoundViolation),
 }
 
 pub fn try_select_initial_step(
@@ -235,6 +237,25 @@ pub fn try_select_initial_step(
     order: f64,
     rtol: NumberOrVec,
     atol: NumberOrVec,
+) -> Result<f64, InitialStepError> {
+    try_select_initial_step_with_state_bounds(
+        fun, t0, y0, t_bound, max_step, f0, direction, order, rtol, atol, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn try_select_initial_step_with_state_bounds(
+    fun: &Box<dyn Fn(f64, &DVector<f64>) -> DVector<f64>>,
+    t0: f64,
+    y0: &DVector<f64>,
+    t_bound: f64,
+    max_step: f64,
+    f0: &DVector<f64>,
+    direction: f64,
+    order: f64,
+    rtol: NumberOrVec,
+    atol: NumberOrVec,
+    bounds: Option<&IvpStateBounds>,
 ) -> Result<f64, InitialStepError> {
     if y0.len() == 0 {
         return Ok(f64::INFINITY);
@@ -259,6 +280,11 @@ pub fn try_select_initial_step(
 
     let h0 = h0.min(interval_length);
     let y1 = y0 + h0 * direction * f0;
+    if let Some(violation) =
+        bounds.and_then(|bounds| bounds.violation(t0 + h0 * direction, y1.as_slice()))
+    {
+        return Err(InitialStepError::StateBoundViolation(violation));
+    }
     let f1 = fun(t0 + h0 * direction, &y1);
     if f1.len() != y0.len() {
         return Err(InitialStepError::RhsDimension);
@@ -894,4 +920,4 @@ where
 }
 */
 /*
-*/
+ */

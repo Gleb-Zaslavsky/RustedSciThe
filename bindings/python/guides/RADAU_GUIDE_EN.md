@@ -96,6 +96,14 @@ step, `max_step` caps it, and `max_steps`, `max_newton_iterations` and
 otherwise use the returned accepted trajectory. Result arrays are owned
 NumPy `float64` arrays, not views into a reusable Rust workspace.
 
+For a fixed-size dataset, use `output="sampled"` with exactly one of
+`sample_count=N` or `sample_times=[...]`. `sample_count` includes both interval
+endpoints; explicit times must be finite, strictly ordered in integration
+direction, and inside `[t0, t_end]`. Radau evaluates these values from its
+native collocation dense output; it does not force integration steps onto the
+requested grid. Read the resulting `(times, states)` from
+`solution.trajectory_arrays()`.
+
 Choose `telemetry="counters"`, `"timings"` or `"detailed"` in `SolverOptions`.
 `counters` collects discrete operation counts only, `timings` collects durations
 only, and `detailed` collects both. Then inspect `telemetry_counters()`,

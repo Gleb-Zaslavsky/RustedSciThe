@@ -83,6 +83,7 @@ fn bdf_wrapper_matches_native_dense_expr_legacy_trajectory_and_counters() {
             None,
             5,
             1_000_000,
+            None,
         )
         .expect("wrapper construction")
     });
@@ -167,6 +168,7 @@ fn radau_wrapper_matches_native_dense_expr_legacy_solution_and_counters() {
             6,
             12,
             None,
+            None,
         )
         .expect("wrapper construction")
     });
@@ -245,6 +247,7 @@ fn backward_euler_wrapper_matches_native_dense_expr_legacy_trajectory() {
             1e-8,
             100,
             Some(options.borrow(py)),
+            None,
             None,
             None,
         )

@@ -53,6 +53,12 @@ while preserving parameter values and prepared callbacks. It resets the
 numerical trajectory and Newton state; it does not continue from the previous
 endpoint.
 
+`BackwardEulerSolution.resample_uniform(count)` and `resample_at(times)` return
+owned NumPy `(times, states)` arrays using explicit piecewise-linear
+interpolation of accepted states. Uniform output spans the interval actually
+reached by the solve. This post-processing does not rerun the solver or change
+its telemetry; extrapolation is rejected.
+
 ## AOT and diagnostics
 
 AOT shares the native build/cache lifecycle. A compiler is optional for

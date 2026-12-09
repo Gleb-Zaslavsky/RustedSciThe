@@ -41,6 +41,7 @@ use rustedscithe_core::numerical::optimization::universal_fitting::{
 };
 
 use crate::errors::{BvpError, SolverError, TaskDocumentError, annotate, catch_panic};
+use crate::ivp_events::PyIvpEventOccurrence;
 use crate::universal_fitting::PyUniversalFittingSolution;
 
 fn task_location(error: &TaskRunnerError) -> (Option<usize>, Option<usize>) {
@@ -256,6 +257,7 @@ fn status_label(status: Option<&IvpRunStatus>) -> Option<String> {
         IvpRunStatus::Finished => "finished".to_owned(),
         IvpRunStatus::Failed => "failed".to_owned(),
         IvpRunStatus::StoppedByCondition => "stopped_by_condition".to_owned(),
+        IvpRunStatus::StoppedByEvent => "stopped_by_event".to_owned(),
         IvpRunStatus::Unknown(value) => value.clone(),
     })
 }
@@ -271,6 +273,7 @@ pub struct IvpTaskResult {
     states: Vec<Vec<f64>>,
     status: Option<String>,
     status_code: Option<String>,
+    event_occurrences: Option<Vec<PyIvpEventOccurrence>>,
     continuation: Option<ContinuationSnapshot>,
 }
 
@@ -320,6 +323,9 @@ impl IvpTaskResult {
             states: matrix_rows(result.y_result.as_ref()),
             status: result.status,
             status_code: status_label(result.status_code.as_ref()),
+            event_occurrences: result
+                .event_occurrences
+                .map(|items| items.into_iter().map(Into::into).collect()),
             continuation,
         }
     }
@@ -707,6 +713,12 @@ impl IvpTaskResult {
     /// Stable machine-readable status code, or `None` when unavailable.
     pub fn status_code(&self) -> Option<String> {
         self.status_code.clone()
+    }
+
+    #[getter]
+    /// Localized events from this task's solve, or `None` when no event was configured.
+    pub fn event_occurrences(&self) -> Option<Vec<PyIvpEventOccurrence>> {
+        self.event_occurrences.clone()
     }
 
     /// Return the common solver-independent result snapshot used by batch

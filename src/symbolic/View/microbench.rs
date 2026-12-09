@@ -321,11 +321,25 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("system clock should be after unix epoch")
             .as_nanos();
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("test-artifacts")
-            .join("view-microbench")
-            .join(format!("{label}-{}-{nonce}", std::process::id()))
+        // Generated Rust crates add their own Cargo target tree below this
+        // path; keep test-owned artifacts near a drive root for Windows link.exe.
+        let root = if cfg!(windows) {
+            std::env::var_os("RST_AOT_TEST_ROOT")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    let drive = std::env::var_os("SystemDrive").unwrap_or_else(|| "C:".into());
+                    PathBuf::from(drive).join("_a")
+                })
+        } else {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join("test-artifacts")
+        };
+        // Keep only the backend prefix: the nested generated crate already
+        // includes its full descriptive name, and this outer label is only
+        // diagnostic. Short components are required for link.exe's path cap.
+        let short_label = label.split('-').next().unwrap_or("mb");
+        root.join(format!("{short_label}-{}-{nonce}", std::process::id()))
     }
 
     fn build_real_combustion_discretized_bvp(

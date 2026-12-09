@@ -115,6 +115,32 @@ impl RadauOutputCollector {
         Ok(())
     }
 
+    pub(crate) fn requires_dense_segment(&self) -> bool {
+        self.history.is_some()
+    }
+
+    pub(crate) fn truncate_after(&mut self, t: f64) -> Result<(), RadauError> {
+        if let Some(history) = &mut self.history {
+            if !history.segments().is_empty() {
+                history.truncate_after(t)?;
+            }
+        }
+        if let RadauOutputPolicy::Sampled(times) = &mut self.policy {
+            let start = self
+                .history
+                .as_ref()
+                .and_then(|history| history.segments().first())
+                .map(|segment| segment.interval().0)
+                .unwrap_or(t);
+            if t >= start {
+                times.retain(|time| *time <= t);
+            } else {
+                times.retain(|time| *time >= t);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn finish(self) -> Result<RadauOutput, RadauError> {
         match self.policy {
             RadauOutputPolicy::FinalOnly => Ok(RadauOutput::FinalOnly),
@@ -131,5 +157,42 @@ impl RadauOutputCollector {
                 })
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RadauOutputCollector, RadauOutputPolicy};
+    use crate::numerical::Radau::new::dense_output::RadauDenseOutputSegment;
+
+    #[test]
+    fn final_only_output_does_not_request_owned_dense_segments() {
+        let final_only = RadauOutputCollector::new(RadauOutputPolicy::FinalOnly, 2).unwrap();
+        let dense = RadauOutputCollector::new(RadauOutputPolicy::Dense, 2).unwrap();
+        let sampled =
+            RadauOutputCollector::new(RadauOutputPolicy::Sampled(vec![0.0, 0.5, 1.0]), 2).unwrap();
+
+        assert!(!final_only.requires_dense_segment());
+        assert!(dense.requires_dense_segment());
+        assert!(sampled.requires_dense_segment());
+    }
+
+    #[test]
+    fn sampled_output_discards_requested_times_after_terminal_root() {
+        let mut collector = RadauOutputCollector::new(
+            RadauOutputPolicy::Sampled(vec![0.0, 0.25, 0.5, 0.75, 1.0]),
+            1,
+        )
+        .unwrap();
+        collector
+            .push(RadauDenseOutputSegment::new(0.0, 1.0, vec![0.0], vec![1.0, 0.0, 0.0]).unwrap())
+            .unwrap();
+        collector.truncate_after(0.5).unwrap();
+        let output = collector.finish().unwrap();
+        assert_eq!(
+            output.sample_many(&[0.0, 0.25, 0.5], 1).unwrap(),
+            vec![0.0, 0.25, 0.5]
+        );
+        assert!(output.sample_into(0.75, &mut [0.0]).is_err());
     }
 }

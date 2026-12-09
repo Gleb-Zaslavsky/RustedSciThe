@@ -2211,7 +2211,10 @@ fn sparse_solver_bundle_collects_real_bvp_lambdify_runtime_and_metadata() {
 
 #[test]
 fn sparse_solver_bundle_collects_real_bvp_compiled_aot_metadata() {
-    let (eq_system, values, arg, border_conditions) = real_bvp_inputs();
+    let (mut eq_system, values, arg, border_conditions) = real_bvp_inputs();
+    // Keep this fake-artifact metadata fixture distinct from tests that link a
+    // runtime for the shared `real_bvp_inputs()` digest in parallel.
+    eq_system[0] = Expr::parse_expression("y-z+0.123456789");
     let mut staged = Jacobian::new();
     staged.discretization_system_BVP_par(
         eq_system.clone(),

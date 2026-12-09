@@ -145,6 +145,7 @@ pub fn run_parsed_task_envelope(
 const MAX_INLINE_NUMERIC_VALUES: usize = 4096;
 const MAX_INLINE_CONTINUATION_SEGMENTS: usize = 128;
 const MAX_INLINE_DIAGNOSTIC_ATTEMPTS: usize = 1024;
+const MAX_INLINE_IVP_EVENT_OCCURRENCES: usize = 64;
 
 pub(crate) fn result_envelope(result: TaskRunResult) -> Value {
     let successful = result.is_successful();
@@ -196,6 +197,9 @@ pub(crate) fn result_envelope(result: TaskRunResult) -> Value {
                 "data_omitted": data_omitted,
                 "omission_reason": omission_reason,
                 "continuation": ivp_continuation_summary(result.continuation.as_ref()),
+                "event_occurrences": ivp_event_occurrence_summary(
+                    result.event_occurrences.as_deref(),
+                ),
             })
         }
         TaskRunResult::Bvp(result) => {
@@ -388,6 +392,45 @@ fn ivp_continuation_summary(
         "prepared_reuses": continuation.prepared_reuses,
         "segments": segments,
         "segments_omitted": omitted,
+    })
+}
+
+fn ivp_event_occurrence_summary(
+    occurrences: Option<&[crate::numerical::ivp_events::IvpEventOccurrence]>,
+) -> Value {
+    let Some(occurrences) = occurrences else {
+        return Value::Null;
+    };
+
+    let mut remaining_state_values = MAX_INLINE_NUMERIC_VALUES;
+    let included = occurrences
+        .iter()
+        .take(MAX_INLINE_IVP_EVENT_OCCURRENCES)
+        .map(|occurrence| {
+            let include_state = occurrence.state.len() <= remaining_state_values;
+            if include_state {
+                remaining_state_values -= occurrence.state.len();
+            }
+            json!({
+                "id": occurrence.id,
+                "time": json_f64(occurrence.time),
+                "terminal": occurrence.terminal,
+                "state_count": occurrence.state.len(),
+                "state": if include_state {
+                    json!(occurrence.state.iter().copied().map(json_f64).collect::<Vec<_>>())
+                } else {
+                    Value::Null
+                },
+                "state_omitted": !include_state,
+            })
+        })
+        .collect::<Vec<_>>();
+
+    json!({
+        "occurrence_count": occurrences.len(),
+        "occurrences": included,
+        "occurrences_omitted": occurrences.len().saturating_sub(MAX_INLINE_IVP_EVENT_OCCURRENCES),
+        "state_value_limit": MAX_INLINE_NUMERIC_VALUES,
     })
 }
 
@@ -3652,6 +3695,11 @@ fn classify_bdf_error(
                 UnsupportedJacobianSparsity => "ivp.bdf.configuration.sparsity_unsupported",
                 UnsupportedVectorizedRhs => "ivp.bdf.configuration.vectorized_rhs_unsupported",
                 JacobianCallback => "ivp.bdf.configuration.jacobian_callback_failed",
+                StateBoundsDimension => "ivp.bdf.configuration.state_bounds_dimension",
+                StateBoundsMustBeSetBeforePreparation => {
+                    "ivp.bdf.configuration.state_bounds_lifecycle"
+                }
+                StateBoundViolation(_) => "ivp.bdf.state_bounds.violated",
             };
             error_class(
                 code,
@@ -3677,9 +3725,38 @@ fn classify_bdf_error(
                 NonFiniteRhs => "ivp.bdf.rhs.non_finite",
                 JacobianCallback => "ivp.bdf.jacobian.callback_failed",
                 InternalStateInvariant => "ivp.bdf.internal_invariant_failed",
+                StateBoundViolation(_) => "ivp.bdf.state_bounds.violated",
             };
             error_class(code, "bdf_step_error", "solve", None, Value::Null)
         }
+        EventConfiguration(error) => error_class(
+            "ivp.bdf.event.configuration_invalid",
+            "bdf_event_configuration_error",
+            "configuration",
+            Some("$.solver_options.events".into()),
+            json!({"reason": error.to_string()}),
+        ),
+        EventEvaluation(error) => error_class(
+            "ivp.bdf.event.evaluation_failed",
+            "bdf_event_evaluation_error",
+            "event_evaluation",
+            None,
+            json!({"reason": error.to_string()}),
+        ),
+        EventScan(error) => error_class(
+            "ivp.bdf.event.scan_failed",
+            "bdf_event_scan_error",
+            "event_localization",
+            None,
+            json!({"reason": error.to_string()}),
+        ),
+        Sampling(error) => error_class(
+            "ivp.bdf.output_sampling.failed",
+            "bdf_sampling_error",
+            "output_sampling",
+            None,
+            json!({"reason": error.to_string()}),
+        ),
         MaxStepsExceeded { max_steps } => error_class(
             "ivp.bdf.step_budget_exhausted",
             "bdf_max_steps_exceeded",
@@ -3723,6 +3800,13 @@ fn classify_bdf_error(
             None,
             Value::Null,
         ),
+        TerminalEventRequiresFreshRestart => error_class(
+            "ivp.bdf.event.fresh_restart_required",
+            "bdf_terminal_event_requires_fresh_restart",
+            "lifecycle",
+            None,
+            Value::Null,
+        ),
     }
 }
 
@@ -3735,6 +3819,47 @@ fn classify_be_error(error: &crate::numerical::BE::BeError) -> ErrorClassificati
             "configuration",
             Some("$.solver_options".into()),
             Value::Null,
+        ),
+        StateBoundsConfiguration(error) => error_class(
+            "ivp.backward_euler.state_bounds.invalid",
+            "backward_euler_state_bounds_configuration_error",
+            "configuration",
+            Some("$.solver_options.state_bounds".into()),
+            json!({"reason": error.to_string()}),
+        ),
+        StateBoundViolation(violation) => error_class(
+            "ivp.backward_euler.state_bounds.violated",
+            "backward_euler_state_bound_violation",
+            "domain",
+            None,
+            json!({
+                "time": violation.time(),
+                "component": violation.component(),
+                "value": violation.value(),
+                "lower": violation.lower(),
+                "upper": violation.upper(),
+            }),
+        ),
+        EventConfiguration(error) => error_class(
+            "ivp.backward_euler.event.configuration_invalid",
+            "backward_euler_event_configuration_error",
+            "configuration",
+            Some("$.solver_options.events".into()),
+            json!({"reason": error.to_string()}),
+        ),
+        EventEvaluation(error) => error_class(
+            "ivp.backward_euler.event.evaluation_failed",
+            "backward_euler_event_evaluation_error",
+            "event_evaluation",
+            None,
+            json!({"reason": error.to_string()}),
+        ),
+        EventScan(error) => error_class(
+            "ivp.backward_euler.event.scan_failed",
+            "backward_euler_event_scan_error",
+            "event_localization",
+            None,
+            json!({"reason": error.to_string()}),
         ),
         Backend(error) => classify_ivp_backend_error(error),
         GeneratedBackend(_) => error_class(
@@ -3794,6 +3919,26 @@ fn classify_be_error(error: &crate::numerical::BE::BeError) -> ErrorClassificati
                     None,
                     Value::Null,
                 ),
+                StateBoundViolation(violation) => error_class(
+                    "ivp.backward_euler.newton.state_bounds.violated",
+                    "backward_euler_state_bound_violation",
+                    "domain",
+                    None,
+                    json!({
+                        "time": violation.time(),
+                        "component": violation.component(),
+                        "value": violation.value(),
+                        "lower": violation.lower(),
+                        "upper": violation.upper(),
+                    }),
+                ),
+                StateBoundsConfiguration(error) => error_class(
+                    "ivp.backward_euler.newton.state_bounds.invalid",
+                    "backward_euler_state_bounds_configuration_error",
+                    "configuration",
+                    Some("$.solver_options.state_bounds".into()),
+                    json!({"reason": error.to_string()}),
+                ),
                 NonConvergence { max_iterations } => error_class(
                     "ivp.backward_euler.newton.non_convergence",
                     "backward_euler_newton_non_convergence",
@@ -3848,6 +3993,13 @@ fn classify_be_error(error: &crate::numerical::BE::BeError) -> ErrorClassificati
                 "elapsed_ms": snapshot.elapsed.map(|elapsed| elapsed.as_secs_f64() * 1_000.0),
             }),
         ),
+        Sampling(error) => error_class(
+            "ivp.backward_euler.output_sampling.invalid",
+            "backward_euler_output_sampling_error",
+            "configuration",
+            Some("$.output.sample_grid".into()),
+            json!({"reason": error.to_string()}),
+        ),
     }
 }
 
@@ -3859,6 +4011,11 @@ fn classify_radau_error(kind: crate::numerical::Radau::api::RadauErrorKind) -> E
             "ivp.radau.configuration.invalid",
             "radau_configuration_error",
             "configuration",
+        ),
+        StateBounds => (
+            "ivp.radau.state_bounds.violated",
+            "radau_state_bounds_violation",
+            "solve",
         ),
         SymbolicSubstitution => (
             "ivp.radau.symbolic_substitution.invalid",
@@ -3912,6 +4069,11 @@ fn classify_radau_error(kind: crate::numerical::Radau::api::RadauErrorKind) -> E
             "radau_output_error",
             "postprocessing",
         ),
+        Event => (
+            "ivp.radau.event.failed",
+            "radau_event_error",
+            "event_processing",
+        ),
         Aot => ("ivp.radau.aot.failed", "radau_aot_error", "preparation"),
     };
     error_class(code, error_type, stage, None, Value::Null)
@@ -3950,6 +4112,61 @@ fn classify_lsode2_error(
             "solve",
             None,
             Value::Null,
+        ),
+        StateBoundsConfiguration(error) => error_class(
+            "ivp.lsode2.state_bounds.invalid",
+            "lsode2_state_bounds_configuration",
+            "configuration",
+            Some("$.solver_options.state_bounds".into()),
+            json!({"reason": error.to_string()}),
+        ),
+        StateBoundsMustBeSetBeforePreparation => error_class(
+            "ivp.lsode2.state_bounds.lifecycle",
+            "lsode2_state_bounds_lifecycle",
+            "configuration",
+            Some("$.solver_options.state_bounds".into()),
+            Value::Null,
+        ),
+        StateBoundViolation(violation) => error_class(
+            "ivp.lsode2.state_bounds.violated",
+            "lsode2_state_bound_violation",
+            "solve",
+            None,
+            json!({
+                "time": violation.time(),
+                "component": violation.component(),
+                "value": violation.value(),
+                "lower": violation.lower(),
+                "upper": violation.upper(),
+            }),
+        ),
+        EventConfiguration(error) => error_class(
+            "ivp.lsode2.event.configuration.invalid",
+            "lsode2_event_configuration_error",
+            "configuration",
+            Some("$.solver_options.events".into()),
+            json!({"reason": error.to_string()}),
+        ),
+        EventEvaluation(error) => error_class(
+            "ivp.lsode2.event.evaluation.failed",
+            "lsode2_event_evaluation_error",
+            "event_processing",
+            None,
+            json!({"reason": error.to_string()}),
+        ),
+        EventScan(error) => error_class(
+            "ivp.lsode2.event.scan.failed",
+            "lsode2_event_scan_error",
+            "event_processing",
+            None,
+            json!({"reason": error.to_string()}),
+        ),
+        Sampling(error) => error_class(
+            "ivp.lsode2.sampling.invalid",
+            "lsode2_sampling_error",
+            "configuration",
+            Some("$.solver_options.sample_times".into()),
+            json!({"reason": error.to_string()}),
         ),
         Cancelled { snapshot } => {
             let (current_state, omitted) = bounded_vector(&snapshot.current_state);
@@ -6386,6 +6603,18 @@ pub fn task_capabilities_json() -> Value {
     let bvp_effective_defaults = bvp_effective_defaults_by_route();
     let nonlinear_effective_defaults = nonlinear_effective_defaults_by_route();
     let optimization_effective_defaults = optimization_effective_defaults_by_method();
+    let ivp_methods = json!([
+        {"name":"rk45", "route":"nonstiff", "supports_single_solve_cancellation":true, "supports_hard_state_bounds":false, "supports_localized_events":false, "unsupported_options":["symbolic_frontend", "symbolic_execution", "matrix_layout", "execution_policy", "logging", "state_lower_bounds", "state_upper_bounds", "event_expression", "event_id", "event_direction", "event_terminal", "event_time_tolerance", "event_max_localization_iterations", "event_max_occurrences"], "settings": ivp_route_settings("rk45")},
+        {"name":"dopri", "route":"nonstiff", "supports_single_solve_cancellation":true, "supports_hard_state_bounds":false, "supports_localized_events":false, "unsupported_options":["symbolic_frontend", "symbolic_execution", "matrix_layout", "execution_policy", "logging", "state_lower_bounds", "state_upper_bounds", "event_expression", "event_id", "event_direction", "event_terminal", "event_time_tolerance", "event_max_localization_iterations", "event_max_occurrences"], "settings": ivp_route_settings("dopri")},
+        {"name":"dop853", "route":"nonstiff_adaptive", "supports_single_solve_cancellation":true, "supports_hard_state_bounds":false, "supports_localized_events":false, "unsupported_options":["symbolic_frontend", "symbolic_execution", "matrix_layout", "execution_policy", "logging", "state_lower_bounds", "state_upper_bounds", "event_expression", "event_id", "event_direction", "event_terminal", "event_time_tolerance", "event_max_localization_iterations", "event_max_occurrences"], "settings": ivp_route_settings("dop853")},
+        {"name":"ab4", "route":"nonstiff", "supports_single_solve_cancellation":true, "supports_hard_state_bounds":false, "supports_localized_events":false, "unsupported_options":["symbolic_frontend", "symbolic_execution", "matrix_layout", "execution_policy", "logging", "state_lower_bounds", "state_upper_bounds", "event_expression", "event_id", "event_direction", "event_terminal", "event_time_tolerance", "event_max_localization_iterations", "event_max_occurrences"], "settings": ivp_route_settings("ab4")},
+        {"name":"bdf", "route":"native_bdf", "supports_single_solve_cancellation":true, "supports_hard_state_bounds":true, "supports_localized_events":true, "unsupported_options":["step_size", "tolerance", "parallel", "neighborhood_check"], "settings": ivp_route_settings("bdf")},
+        {"name":"backward_euler", "route":"native_backward_euler", "supports_single_solve_cancellation":true, "supports_hard_state_bounds":true, "supports_localized_events":true, "unsupported_options":["rtol", "atol", "max_step", "first_step", "vectorized", "parallel"], "unsupported_option_values":{"matrix_layout":["Sparse", "Banded"], "execution_policy":["Parallel", "Auto"]}, "settings": ivp_route_settings("backward_euler")},
+        {"name":"radau5", "route":"native_radau", "supports_single_solve_cancellation":true, "supports_hard_state_bounds":true, "supports_localized_events":true, "unsupported_options":["step_size", "vectorized", "parallel", "neighborhood_check"], "settings": ivp_route_settings("radau5")},
+        {"name":"lsode", "route":"lsode2_bdf_compatibility", "supports_single_solve_cancellation":false, "supports_hard_state_bounds":true, "supports_localized_events":false, "unsupported_options":["step_size", "tolerance", "max_iterations", "parallel", "neighborhood_check", "event_expression", "event_id", "event_direction", "event_terminal", "event_time_tolerance", "event_max_localization_iterations", "event_max_occurrences"], "settings": ivp_route_settings("lsode")},
+        {"name":"lsoda", "route":"lsode2_auto_adams_bdf", "supports_single_solve_cancellation":false, "supports_hard_state_bounds":true, "supports_localized_events":false, "unsupported_options":["step_size", "tolerance", "max_iterations", "parallel", "neighborhood_check", "event_expression", "event_id", "event_direction", "event_terminal", "event_time_tolerance", "event_max_localization_iterations", "event_max_occurrences"], "settings": ivp_route_settings("lsoda")},
+        {"name":"lsode2", "route":"lsode2_native", "supports_single_solve_cancellation":true, "supports_hard_state_bounds":true, "supports_localized_events":true, "unsupported_options":["step_size", "tolerance", "max_iterations", "parallel", "neighborhood_check"], "settings": ivp_route_settings("lsode2")}
+    ]);
     let bvp = [
         BvpSolverFamilySpec::Damp,
         BvpSolverFamilySpec::Sci,
@@ -6433,18 +6662,7 @@ pub fn task_capabilities_json() -> Value {
                     "solver_options": schema_option_names("/$defs/ivpSolverOptions/properties"),
                     "compatibility": "Controls are parsed by the selected method; inspect_task_json is authoritative for route compatibility."
                 },
-                "methods": [
-                    {"name":"rk45", "route":"nonstiff", "supports_single_solve_cancellation":true, "unsupported_options":["symbolic_frontend", "symbolic_execution", "matrix_layout", "execution_policy", "logging"], "settings": ivp_route_settings("rk45")},
-                    {"name":"dopri", "route":"nonstiff", "supports_single_solve_cancellation":true, "unsupported_options":["symbolic_frontend", "symbolic_execution", "matrix_layout", "execution_policy", "logging"], "settings": ivp_route_settings("dopri")},
-                    {"name":"dop853", "route":"nonstiff_adaptive", "supports_single_solve_cancellation":true, "unsupported_options":["symbolic_frontend", "symbolic_execution", "matrix_layout", "execution_policy", "logging"], "settings": ivp_route_settings("dop853")},
-                    {"name":"ab4", "route":"nonstiff", "supports_single_solve_cancellation":true, "unsupported_options":["symbolic_frontend", "symbolic_execution", "matrix_layout", "execution_policy", "logging"], "settings": ivp_route_settings("ab4")},
-                    {"name":"bdf", "route":"native_bdf", "supports_single_solve_cancellation":true, "unsupported_options":["step_size", "tolerance", "parallel", "neighborhood_check"], "settings": ivp_route_settings("bdf")},
-                    {"name":"backward_euler", "route":"native_backward_euler", "supports_single_solve_cancellation":true, "unsupported_options":["rtol", "atol", "max_step", "first_step", "vectorized", "parallel"], "unsupported_option_values":{"matrix_layout":["Sparse", "Banded"], "execution_policy":["Parallel", "Auto"]}, "settings": ivp_route_settings("backward_euler")},
-                    {"name":"radau5", "route":"native_radau", "supports_single_solve_cancellation":true, "unsupported_options":["step_size", "vectorized", "parallel", "neighborhood_check"], "settings": ivp_route_settings("radau5")},
-                    {"name":"lsode", "route":"lsode2_bdf_compatibility", "supports_single_solve_cancellation":false, "unsupported_options":["step_size", "tolerance", "max_iterations", "parallel", "neighborhood_check"], "settings": ivp_route_settings("lsode")},
-                    {"name":"lsoda", "route":"lsode2_auto_adams_bdf", "supports_single_solve_cancellation":false, "unsupported_options":["step_size", "tolerance", "max_iterations", "parallel", "neighborhood_check"], "settings": ivp_route_settings("lsoda")},
-                    {"name":"lsode2", "route":"lsode2_native", "supports_single_solve_cancellation":true, "unsupported_options":["step_size", "tolerance", "max_iterations", "parallel", "neighborhood_check"], "settings": ivp_route_settings("lsode2")}
-                ],
+                "methods": ivp_methods,
                 "continuation_cancellation": {"fresh_segments":"supported when the selected method supports single-solve cancellation", "explicit_restart_segments":"supported for BDF, Backward Euler, Radau5, and LSODE2", "stateful_continue":false},
                 "route_axes": {"symbolic_frontends":["ExprLegacy", "AtomView"], "symbolic_executions":["Lambdify", "AOT"], "linear_layouts":["Dense", "Sparse", "Banded"], "callback_policies":["Sequential", "Parallel", "Auto"], "telemetry_modes":["Off", "Counters", "Timings", "Detailed"]},
                 "route_axes_apply_to": ["bdf", "backward_euler", "radau5", "lsode", "lsoda", "lsode2"],
@@ -6588,6 +6806,15 @@ fn ivp_route_settings(method: &str) -> Vec<String> {
             "lsode2_stop_comparator",
             "lsode2_stop_target",
             "lsode2_stop_tolerance",
+            "state_lower_bounds",
+            "state_upper_bounds",
+            "event_expression",
+            "event_id",
+            "event_direction",
+            "event_terminal",
+            "event_time_tolerance",
+            "event_max_localization_iterations",
+            "event_max_occurrences",
         ],
         "bdf" => &[
             "step_size",
@@ -6612,6 +6839,13 @@ fn ivp_route_settings(method: &str) -> Vec<String> {
             "lsode2_stop_comparator",
             "lsode2_stop_target",
             "lsode2_stop_tolerance",
+            "event_expression",
+            "event_id",
+            "event_direction",
+            "event_terminal",
+            "event_time_tolerance",
+            "event_max_localization_iterations",
+            "event_max_occurrences",
         ],
         "radau5" => &[
             "step_size",
@@ -6663,7 +6897,21 @@ fn ivp_route_settings(method: &str) -> Vec<String> {
             "lsode2_stop_target",
             "lsode2_stop_tolerance",
         ],
-        "lsode" | "lsoda" | "lsode2" => &[
+        "lsode" | "lsoda" => &[
+            "step_size",
+            "tolerance",
+            "max_iterations",
+            "parallel",
+            "neighborhood_check",
+            "event_expression",
+            "event_id",
+            "event_direction",
+            "event_terminal",
+            "event_time_tolerance",
+            "event_max_localization_iterations",
+            "event_max_occurrences",
+        ],
+        "lsode2" => &[
             "step_size",
             "tolerance",
             "max_iterations",
@@ -6889,6 +7137,15 @@ fn task_setting_descriptions(family: &str) -> Value {
         ("matrix_layout", "Linear-system storage/solver layout; accepted layouts are route-specific."),
         ("linear_structure", "Alias for the requested linear-system structure."),
         ("vectorized", "Whether the selected callback is declared to accept vectorized state batches."),
+        ("state_lower_bounds", "Per-state hard lower bounds in the declared unknown order; supported only by stiff native IVP routes."),
+        ("state_upper_bounds", "Per-state hard upper bounds in the declared unknown order; supported only by stiff native IVP routes."),
+        ("event_id", "Stable identifier returned with each localized event occurrence; defaults to event."),
+        ("event_expression", "One scalar Expr event surface g(t, state, parameters)=0; supported by Radau5, Backward Euler and native LSODE2."),
+        ("event_direction", "Crossing direction along integration order: rising, falling or either."),
+        ("event_terminal", "Whether the first localized occurrence stops the current IVP solve; defaults to true."),
+        ("event_time_tolerance", "Positive time tolerance for event-root localization on the accepted numerical trajectory."),
+        ("event_max_localization_iterations", "Maximum root-localization iterations per event crossing."),
+        ("event_max_occurrences", "Maximum retained event occurrences; task documents allow at most 4096."),
         ("parallel", "Legacy parallel-callback switch; use execution_policy when supported."),
         ("neighborhood_check", "BDF neighborhood-check threshold; interpreted by the native BDF route."),
         ("lsode2_method_family", "LSODE2 integration family: automatic switching, Adams, or BDF."),
@@ -6972,6 +7229,10 @@ fn task_setting_descriptions(family: &str) -> Value {
 
 fn task_setting_values(family: &str) -> Value {
     match family {
+        "ivp" => json!({
+            "event_direction": ["rising", "falling", "either"],
+            "event_terminal": [true, false]
+        }),
         "bvp" => json!({
             "sparse_factorization": ["standard_faer", "superlu"],
             "execution_policy": ["Sequential", "Parallel", "Auto"],
@@ -7452,6 +7713,63 @@ mod tests {
         );
         assert!(response["diagnostics"].is_null());
         assert!(response["result"]["continuation"].is_null());
+        assert!(response["result"]["event_occurrences"].is_null());
+    }
+
+    #[test]
+    fn ivp_event_results_are_returned_in_a_bounded_json_envelope() {
+        let input = r#"{
+            "format_version":1,
+            "task":{"solver":"IVP","method":"Radau5"},
+            "equations":{"arg":"t","unknowns":["a","b"],"rhs":["-5*a","5*a"]},
+            "initial_conditions":{"t0":0.0,"t_end":1.0,"y0":[1.0,0.0]},
+            "solver_options":{
+                "event_id":"converted",
+                "event_expression":"b-0.5",
+                "event_direction":"rising",
+                "event_terminal":true,
+                "event_time_tolerance":1e-9
+            }
+        }"#;
+        let response = run_task_json_envelope(input);
+        assert_eq!(response["status"], "succeeded", "{response}");
+        assert_eq!(response["result"]["solver_status"], "stopped_by_event");
+        let event_result = &response["result"]["event_occurrences"];
+        assert_eq!(event_result["occurrence_count"], 1);
+        assert_eq!(event_result["occurrences"][0]["id"], "converted");
+        assert_eq!(event_result["occurrences"][0]["terminal"], true);
+        assert_eq!(event_result["occurrences"][0]["state_count"], 2);
+        assert_eq!(event_result["occurrences"][0]["state_omitted"], false);
+        assert!((event_result["occurrences"][0]["state"][1].as_f64().unwrap() - 0.5).abs() < 1e-7);
+
+        let schema: Value = serde_json::from_str(TASK_RESULT_JSON_SCHEMA).unwrap();
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        assert!(validator.is_valid(&response), "schema rejected {response}");
+    }
+
+    #[test]
+    fn ivp_event_summary_bounds_occurrence_and_state_payloads() {
+        use crate::numerical::ivp_events::IvpEventOccurrence;
+
+        let occurrences = (0..65)
+            .map(|index| IvpEventOccurrence {
+                id: format!("event-{index}"),
+                time: index as f64,
+                state: if index == 0 {
+                    vec![0.0; super::MAX_INLINE_NUMERIC_VALUES + 1]
+                } else {
+                    vec![index as f64]
+                },
+                terminal: false,
+            })
+            .collect::<Vec<_>>();
+        let summary = super::ivp_event_occurrence_summary(Some(&occurrences));
+        assert_eq!(summary["occurrence_count"], 65);
+        assert_eq!(summary["occurrences"].as_array().unwrap().len(), 64);
+        assert_eq!(summary["occurrences_omitted"], 1);
+        assert_eq!(summary["occurrences"][0]["state"], Value::Null);
+        assert_eq!(summary["occurrences"][0]["state_omitted"], true);
+        assert_eq!(summary["occurrences"][1]["state"], serde_json::json!([1.0]));
     }
 
     #[test]
@@ -8667,8 +8985,8 @@ mod tests {
         snapshot.collocation_evaluations = 8;
         snapshot.newton_jacobian_refreshes = 2;
         let error = TaskRunnerError::Bvp(BvpTaskError::BvpSciWithTelemetry {
-            source: BvpSciNewError::SingularJacobian,
-            telemetry: Some(snapshot),
+            source: Box::new(BvpSciNewError::SingularJacobian),
+            telemetry: Some(Box::new(snapshot)),
         });
         let response = super::error_envelope(&error);
         assert_eq!(response["error"]["code"], "bvp.sci.singular_jacobian");
@@ -8690,8 +9008,8 @@ mod tests {
             ..Default::default()
         };
         let error = TaskRunnerError::Bvp(BvpTaskError::BvpSciWithTelemetry {
-            source: BvpSciNewError::NewtonFailure { iterations: 3 },
-            telemetry: Some(detailed),
+            source: Box::new(BvpSciNewError::NewtonFailure { iterations: 3 }),
+            telemetry: Some(Box::new(detailed)),
         });
         let response = super::error_envelope(&error);
         assert_eq!(
@@ -8773,9 +9091,9 @@ mod tests {
         assert_eq!(response["error"]["details"]["reason"], "must be positive");
 
         let native_error = crate::command_interpreter::task_runner::TaskRunnerError::Bvp(
-            crate::command_interpreter::task_parser_bvp::BvpTaskError::BvpSci(
+            crate::command_interpreter::task_parser_bvp::BvpTaskError::BvpSci(Box::new(
                 crate::numerical::BVP_sci::new::error::BvpSciNewError::SingularJacobian,
-            ),
+            )),
         );
         let response = super::error_envelope(&native_error);
         assert_eq!(response["task_family"], "bvp");
@@ -9222,7 +9540,7 @@ mod tests {
             CorrectionNewtonTelemetrySnapshot,
         };
 
-        let failure = TaskRunnerError::Bvp(BvpTaskError::CorrectionNewton(
+        let failure = TaskRunnerError::Bvp(BvpTaskError::CorrectionNewton(Box::new(
             CorrectionNewtonSolverError::Cancelled {
                 report: CorrectionNewtonSolveReport {
                     state: nalgebra::DVector::from_vec(vec![0.25, -0.5]),
@@ -9242,7 +9560,7 @@ mod tests {
                     telemetry_mode: CorrectionNewtonTelemetryMode::Counters,
                 },
             },
-        ));
+        )));
 
         let response = super::error_envelope(&failure);
         assert_eq!(response["status"], "failed");
@@ -9662,6 +9980,40 @@ mod tests {
             caps["families"][0]["methods"][8]["supports_single_solve_cancellation"],
             false
         );
+        assert_eq!(
+            caps["families"][0]["methods"][4]["supports_hard_state_bounds"],
+            true
+        );
+        assert_eq!(
+            caps["families"][0]["methods"][4]["supports_localized_events"],
+            true
+        );
+        assert_eq!(
+            caps["families"][0]["setting_values"]["event_direction"],
+            serde_json::json!(["rising", "falling", "either"])
+        );
+        assert!(
+            caps["families"][0]["setting_descriptions"]["event_expression"]
+                .as_str()
+                .unwrap()
+                .contains("scalar Expr")
+        );
+        for index in [5, 6, 9] {
+            assert_eq!(
+                caps["families"][0]["methods"][index]["supports_hard_state_bounds"],
+                true
+            );
+            assert_eq!(
+                caps["families"][0]["methods"][index]["supports_localized_events"],
+                true
+            );
+        }
+        for index in [0, 1, 2, 3, 7, 8] {
+            assert_eq!(
+                caps["families"][0]["methods"][index]["supports_localized_events"],
+                false
+            );
+        }
         assert_eq!(
             caps["families"][0]["methods"][9]["supports_single_solve_cancellation"],
             true

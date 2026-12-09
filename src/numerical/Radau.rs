@@ -23,7 +23,7 @@ pub use api::{
     RadauAotConfig, RadauConfig, RadauError, RadauErrorKind, RadauExecution, RadauExecutionPolicy,
     RadauFrontend, RadauJacobianSource, RadauMatrixLayout, RadauNativeSolver, RadauOutputPolicy,
     RadauProblem, RadauSolution, RadauSolver, RadauTelemetryMode, RadauTelemetryReport,
-    RadauTelemetryScopeKind, RadauTelemetryScopeMetadata,
+    RadauTelemetryScopeKind, RadauTelemetryScopeMetadata, RadauTerminationReason,
 };
 
 /// Convenient import set for ordinary symbolic Radau applications.
@@ -33,7 +33,7 @@ pub mod prelude {
         RadauExecutionPolicy, RadauFrontend, RadauJacobianSource, RadauMatrixLayout,
         RadauNativeSolver, RadauOutputPolicy, RadauProblem, RadauSolution, RadauSolver,
         RadauTelemetryMode, RadauTelemetryReport, RadauTelemetryScopeKind,
-        RadauTelemetryScopeMetadata,
+        RadauTelemetryScopeMetadata, RadauTerminationReason,
     };
 }
 

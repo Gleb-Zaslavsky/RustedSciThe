@@ -1,4 +1,5 @@
 use super::algorithm::Lsode2ControllerConfig;
+use crate::numerical::interpolation::trajectory_sampling::SampleGrid;
 use crate::symbolic::codegen::codegen_aot_driver::AotCodegenBackend;
 use crate::symbolic::codegen::codegen_runtime_api::{
     DenseJacobianChunkingStrategy, ResidualChunkingStrategy,
@@ -891,6 +892,9 @@ pub struct Lsode2ProblemConfig {
     pub lambdify_execution_policy: IvpLambdifyExecutionPolicy,
     /// Optional shared telemetry for symbolic preparation and native execution.
     pub telemetry: IvpTelemetry,
+    /// Optional accepted-step Nordsieck output samples. Sampling is opt-in and
+    /// does not alter the native accepted-step trajectory.
+    pub sample_grid: Option<SampleGrid>,
 }
 
 impl Lsode2ProblemConfig {
@@ -957,7 +961,13 @@ impl Lsode2ProblemConfig {
             native_execution: Lsode2NativeExecutionConfig::default(),
             lambdify_execution_policy: IvpLambdifyExecutionPolicy::default(),
             telemetry: IvpTelemetry::disabled(),
+            sample_grid: None,
         }
+    }
+
+    pub fn with_sample_grid(mut self, grid: SampleGrid) -> Self {
+        self.sample_grid = Some(grid);
+        self
     }
 
     /// Enables typed, opt-in telemetry without changing solver numerics.

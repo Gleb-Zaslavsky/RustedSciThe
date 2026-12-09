@@ -100,11 +100,14 @@ extern crate sprs;
 
 use na::{DMatrix, DVector, Dyn, LU};
 
+use crate::numerical::ivp_constraints::{
+    IvpStateBoundViolation, IvpStateBounds, IvpStateBoundsConfigError,
+};
 use crate::numerical::logging::{SolverLogGuard, SolverLogLevel, solver_info};
 use std::f64;
 
 use crate::numerical::BDF::common::{
-    NumberOrVec, newton_tol, norm, try_select_initial_step, validate_tol,
+    NumberOrVec, newton_tol, norm, try_select_initial_step_with_state_bounds, validate_tol,
 };
 use crate::somelinalg::banded::storage::Banded;
 use faer::sparse::Triplet;
@@ -133,7 +136,35 @@ pub enum BdfStepError {
     NonFiniteRhs,
     JacobianCallback,
     InternalStateInvariant,
+    StateBoundViolation(IvpStateBoundViolation),
 }
+
+/// Failure to evaluate the Nordsieck continuous extension on the last
+/// accepted BDF interval.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BdfDenseOutputError {
+    NoAcceptedStep,
+    OutputDimension { expected: usize, actual: usize },
+    TimeOutsideAcceptedInterval { time: f64, start: f64, end: f64 },
+}
+
+impl Display for BdfDenseOutputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoAcceptedStep => write!(f, "no accepted BDF interval is available"),
+            Self::OutputDimension { expected, actual } => write!(
+                f,
+                "BDF dense-output buffer has length {actual}; expected {expected}"
+            ),
+            Self::TimeOutsideAcceptedInterval { time, start, end } => write!(
+                f,
+                "dense-output time {time} is outside accepted interval [{start}, {end}]"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for BdfDenseOutputError {}
 
 impl std::error::Error for BdfStepError {}
 
@@ -205,6 +236,9 @@ pub enum BdfConfigurationError {
     UnsupportedJacobianSparsity,
     UnsupportedVectorizedRhs,
     JacobianCallback,
+    StateBoundsDimension,
+    StateBoundsMustBeSetBeforePreparation,
+    StateBoundViolation(IvpStateBoundViolation),
 }
 
 impl Display for BdfConfigurationError {
@@ -248,6 +282,11 @@ impl Display for BdfConfigurationError {
                 "vectorized RHS callbacks are not supported by the BDF solver"
             }
             Self::JacobianCallback => "dense Jacobian callback failed during initialization",
+            Self::StateBoundsDimension => "state bounds dimension must match the initial state",
+            Self::StateBoundsMustBeSetBeforePreparation => {
+                "state bounds must be configured before BDF backend preparation"
+            }
+            Self::StateBoundViolation(_) => "state is outside its configured hard bounds",
         };
         f.write_str(message)
     }
@@ -273,6 +312,7 @@ impl Display for BdfStepError {
             Self::NonFiniteRhs => "RHS contains non-finite entries",
             Self::JacobianCallback => "dense Jacobian callback failed",
             Self::InternalStateInvariant => "BDF runtime state invariant was violated",
+            Self::StateBoundViolation(_) => "BDF state is outside its configured hard bounds",
         };
         f.write_str(message)
     }
@@ -444,6 +484,7 @@ enum PreparedBdfJacobianSource {
 enum BdfRhsOutputError {
     Dimension,
     NonFinite,
+    StateBoundViolation(IvpStateBoundViolation),
 }
 
 fn validate_rhs_output(rhs: &DVector<f64>, dimension: usize) -> Result<(), BdfRhsOutputError> {
@@ -938,6 +979,7 @@ fn solve_bdf_system<F>(
     collect_timings: bool,
     timing_scopes: &mut BdfTimingScopes,
     workspace: &mut NewtonWorkspace,
+    state_bounds: Option<&IvpStateBounds>,
 ) -> Result<NewtonSystemResult, BdfStepError>
 where
     F: Fn(f64, &DVector<f64>) -> DVector<f64>,
@@ -950,6 +992,11 @@ where
     let mut completed_iteration_budget = true;
     for k in 0..NEWTON_MAXITER {
         iterations = k + 1;
+        if let Some(violation) =
+            state_bounds.and_then(|bounds| bounds.violation(t_new, workspace.state.as_slice()))
+        {
+            return Err(BdfStepError::StateBoundViolation(violation));
+        }
         let f = fun(t_new, &workspace.state);
         if f.len() != y_predict.len() {
             return Err(BdfStepError::RhsDimension);
@@ -1002,6 +1049,11 @@ where
         let state_update_start = collect_timings.then(Instant::now);
         workspace.state += &dy;
         workspace.correction += &dy;
+        if let Some(violation) =
+            state_bounds.and_then(|bounds| bounds.violation(t_new, workspace.state.as_slice()))
+        {
+            return Err(BdfStepError::StateBoundViolation(violation));
+        }
         if let Some(start) = state_update_start {
             timing_scopes.newton_state_update_ms_total += start.elapsed().as_secs_f64() * 1_000.0;
         }
@@ -1040,6 +1092,7 @@ fn finite_difference_jacobian_rhs(
     f0: &DVector<f64>,
     atol: &NumberOrVec,
     factor: Option<&DVector<f64>>,
+    bounds: Option<&IvpStateBounds>,
 ) -> Result<FiniteDifferenceJacobian, BdfRhsOutputError> {
     let n = y.len();
     if n == 0 {
@@ -1082,6 +1135,9 @@ fn finite_difference_jacobian_rhs(
     let mut y_pert = y.clone();
     for col in 0..n {
         y_pert[col] = y[col] + h[col];
+        if let Some(violation) = bounds.and_then(|bounds| bounds.violation(t, y_pert.as_slice())) {
+            return Err(BdfRhsOutputError::StateBoundViolation(violation));
+        }
         let f1 = fun(t, &y_pert);
         y_pert[col] = y[col];
         rhs_evaluations += 1;
@@ -1108,6 +1164,11 @@ fn finite_difference_jacobian_rhs(
             let increased_h = (y[col] + increased_factor * y_scale[col]) - y[col];
             if increased_h.is_finite() && increased_h != 0.0 {
                 y_pert[col] = y[col] + increased_h;
+                if let Some(violation) =
+                    bounds.and_then(|bounds| bounds.violation(t, y_pert.as_slice()))
+                {
+                    return Err(BdfRhsOutputError::StateBoundViolation(violation));
+                }
                 let f_retry = fun(t, &y_pert);
                 y_pert[col] = y[col];
                 rhs_evaluations += 1;
@@ -1233,6 +1294,7 @@ pub struct BDF {
     /// written to the shared timestamped solver log.
     logging_level: SolverLogLevel,
     pub direction: f64,
+    state_bounds: Option<IvpStateBounds>,
 }
 
 impl Display for BDF {
@@ -1277,6 +1339,7 @@ impl Debug for BDF {
             )
             .field("logging_level", &self.logging_level)
             .field("direction", &self.direction)
+            .field("state_bounds_enabled", &self.state_bounds.is_some())
             .finish()
     }
 }
@@ -1340,6 +1403,7 @@ impl BDF {
             linear_factorization: None,
             nlu: 0,
             direction: 1.0,
+            state_bounds: None,
             rhs_evaluation_counter: None,
             linear_solve_counter: None,
             linear_solve_time_ms: None,
@@ -1462,6 +1526,50 @@ impl BDF {
         self.t_old
             .filter(|&previous| previous != self.t)
             .map(|previous| (previous, self.t))
+    }
+
+    /// Evaluates SciPy-compatible Nordsieck dense output for the last accepted
+    /// interval into caller-owned storage. This reads the existing Nordsieck
+    /// workspace and allocates nothing.
+    pub fn evaluate_last_accepted_step_into(
+        &self,
+        time: f64,
+        output: &mut [f64],
+    ) -> Result<(), BdfDenseOutputError> {
+        let Some(start) = self.t_old.filter(|&old| old != self.t) else {
+            return Err(BdfDenseOutputError::NoAcceptedStep);
+        };
+        if output.len() != self.n {
+            return Err(BdfDenseOutputError::OutputDimension {
+                expected: self.n,
+                actual: output.len(),
+            });
+        }
+        if !time.is_finite() || time < start.min(self.t) || time > start.max(self.t) {
+            return Err(BdfDenseOutputError::TimeOutsideAcceptedInterval {
+                time,
+                start,
+                end: self.t,
+            });
+        }
+
+        // The Nordsieck columns are rescaled for the next proposed step at
+        // acceptance, so the dense extension uses that scale, as SciPy does.
+        let h = self.h_abs * self.direction;
+        for (component, value) in output.iter_mut().enumerate() {
+            *value = self.D[(0, component)];
+        }
+        let mut product = 1.0;
+        for index in 0..self.order {
+            let shift = self.t - h * index as f64;
+            let denominator = h * (index + 1) as f64;
+            product *= (time - shift) / denominator;
+            let coefficient_row = index + 1;
+            for (component, value) in output.iter_mut().enumerate() {
+                *value += self.D[(coefficient_row, component)] * product;
+            }
+        }
+        Ok(())
     }
 
     /// Returns the direction of integration (`1.0` forward, `-1.0` backward).
@@ -1724,6 +1832,71 @@ impl BDF {
         vectorized: bool,
         first_step: Option<f64>,
     ) -> Result<(), BdfConfigurationError> {
+        self.try_set_initial_with_jacobian_source_and_optional_state_bounds(
+            fun,
+            t0,
+            y0,
+            t_bound,
+            max_step,
+            rtol,
+            atol,
+            jacobian_source,
+            jac_sparsity,
+            vectorized,
+            first_step,
+            None,
+        )
+    }
+
+    /// Initializes a BDF instance with per-component hard state limits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_set_initial_with_jacobian_source_and_state_bounds(
+        &mut self,
+        fun: Box<dyn Fn(f64, &DVector<f64>) -> DVector<f64>>,
+        t0: f64,
+        y0: DVector<f64>,
+        t_bound: f64,
+        max_step: f64,
+        rtol: NumberOrVec,
+        atol: NumberOrVec,
+        jacobian_source: BdfJacobianSource,
+        jac_sparsity: Option<DMatrix<f64>>,
+        vectorized: bool,
+        first_step: Option<f64>,
+        bounds: &IvpStateBounds,
+    ) -> Result<(), BdfConfigurationError> {
+        self.try_set_initial_with_jacobian_source_and_optional_state_bounds(
+            fun,
+            t0,
+            y0,
+            t_bound,
+            max_step,
+            rtol,
+            atol,
+            jacobian_source,
+            jac_sparsity,
+            vectorized,
+            first_step,
+            Some(bounds),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_set_initial_with_jacobian_source_and_optional_state_bounds(
+        &mut self,
+        fun: Box<dyn Fn(f64, &DVector<f64>) -> DVector<f64>>,
+        t0: f64,
+        y0: DVector<f64>,
+        t_bound: f64,
+        max_step: f64,
+        rtol: NumberOrVec,
+        atol: NumberOrVec,
+        jacobian_source: BdfJacobianSource,
+        jac_sparsity: Option<DMatrix<f64>>,
+        vectorized: bool,
+        first_step: Option<f64>,
+        bounds: Option<&IvpStateBounds>,
+    ) -> Result<(), BdfConfigurationError> {
         let _logging_scope = SolverLogGuard::enter(self.logging_level);
         if !t0.is_finite() || !t_bound.is_finite() {
             return Err(BdfConfigurationError::NonFiniteTime);
@@ -1744,6 +1917,20 @@ impl BDF {
         }
 
         let n = y0.len();
+        if let Some(bounds) = bounds {
+            bounds.validate_dimension(n).map_err(|error| match error {
+                IvpStateBoundsConfigError::DimensionMismatch { .. } => {
+                    BdfConfigurationError::StateBoundsDimension
+                }
+                IvpStateBoundsConfigError::NonFiniteBound { .. }
+                | IvpStateBoundsConfigError::ReversedBounds { .. } => {
+                    BdfConfigurationError::StateBoundsDimension
+                }
+            })?;
+            if let Some(violation) = bounds.violation(t0, y0.as_slice()) {
+                return Err(BdfConfigurationError::StateBoundViolation(violation));
+            }
+        }
         for tolerance in [&rtol, &atol] {
             if let NumberOrVec::Vec(values) = tolerance {
                 if values.len() != n {
@@ -1809,7 +1996,7 @@ impl BDF {
         let (initial_h_abs, mut initial_rhs_evaluations) = match first_step {
             Some(step) => (step, 1usize),
             None => {
-                let h_abs = try_select_initial_step(
+                let h_abs = try_select_initial_step_with_state_bounds(
                     &fun,
                     t0,
                     &y0,
@@ -1820,6 +2007,7 @@ impl BDF {
                     1.0,
                     validated_rtol.clone(),
                     validated_atol.clone(),
+                    bounds,
                 )
                 .map_err(|error| match error {
                     crate::numerical::BDF::common::InitialStepError::RhsDimension => {
@@ -1828,6 +2016,9 @@ impl BDF {
                     crate::numerical::BDF::common::InitialStepError::NonFiniteRhs => {
                         BdfConfigurationError::NonFiniteInitialStepRhs
                     }
+                    crate::numerical::BDF::common::InitialStepError::StateBoundViolation(
+                        violation,
+                    ) => BdfConfigurationError::StateBoundViolation(violation),
                 })?;
                 (h_abs, 2usize)
             }
@@ -1842,6 +2033,7 @@ impl BDF {
                     &initial_rhs,
                     &validated_atol,
                     None,
+                    bounds,
                 )
                 .map_err(|error| match error {
                     BdfRhsOutputError::Dimension => {
@@ -1849,6 +2041,9 @@ impl BDF {
                     }
                     BdfRhsOutputError::NonFinite => {
                         BdfConfigurationError::NonFiniteInitialJacobianRhs
+                    }
+                    BdfRhsOutputError::StateBoundViolation(violation) => {
+                        BdfConfigurationError::StateBoundViolation(violation)
                     }
                 })?;
                 initial_rhs_evaluations =
@@ -1903,6 +2098,7 @@ impl BDF {
             initial_h_abs,
             initial_rhs,
             initial_rhs_evaluations,
+            bounds.cloned(),
         );
         Ok(())
     }
@@ -1921,6 +2117,7 @@ impl BDF {
         initial_h_abs: f64,
         initial_rhs: DVector<f64>,
         initial_rhs_evaluations: usize,
+        state_bounds: Option<IvpStateBounds>,
     ) {
         let fun = if self.collect_operation_counters {
             // The initial RHS was validated before mutating the solver and is
@@ -1938,6 +2135,7 @@ impl BDF {
         };
         // prelude imitates super class in python package
         self.prelude(fun, t0, y0, t_bound);
+        self.state_bounds = state_bounds;
         solver_info!("prelude done");
         // initialize parameters, if some parameters are not provided by the user then we will use special functions
         // All public validation is completed by `try_set_initial_with_jacobian_source`
@@ -2285,6 +2483,13 @@ impl BDF {
             h_abs = h.abs();
             let predictor_setup_start = self.collect_operation_timings.then(Instant::now);
             let y_predict = D.rows(0, order + 1).row_sum().transpose();
+            if let Some(violation) = self
+                .state_bounds
+                .as_ref()
+                .and_then(|bounds| bounds.violation(t_new, y_predict.as_slice()))
+            {
+                return (false, Some(BdfStepError::StateBoundViolation(violation)));
+            }
             fill_tolerance_scale(&mut scale, &self.rtol, &self.atol, &y_predict);
             let psi = D.rows(1, order).transpose() * gamma.rows(1, order) / alpha[order];
             if let Some(start) = predictor_setup_start {
@@ -2353,6 +2558,7 @@ impl BDF {
                     self.collect_operation_timings,
                     &mut self.operation_timing_scopes,
                     &mut newton_workspace,
+                    self.state_bounds.as_ref(),
                 ) {
                     Ok(result) => result,
                     Err(error) => return (false, Some(error)),
@@ -2408,6 +2614,9 @@ impl BDF {
                                     Some(match error {
                                         BdfRhsOutputError::Dimension => BdfStepError::RhsDimension,
                                         BdfRhsOutputError::NonFinite => BdfStepError::NonFiniteRhs,
+                                        BdfRhsOutputError::StateBoundViolation(violation) => {
+                                            BdfStepError::StateBoundViolation(violation)
+                                        }
                                     }),
                                 );
                             }
@@ -2418,6 +2627,7 @@ impl BDF {
                                 &f_predict,
                                 &self.atol,
                                 self.jac_factor.as_ref(),
+                                self.state_bounds.as_ref(),
                             ) {
                                 Ok(result) => result,
                                 Err(BdfRhsOutputError::Dimension) => {
@@ -2425,6 +2635,12 @@ impl BDF {
                                 }
                                 Err(BdfRhsOutputError::NonFinite) => {
                                     return (false, Some(BdfStepError::NonFiniteRhs));
+                                }
+                                Err(BdfRhsOutputError::StateBoundViolation(violation)) => {
+                                    return (
+                                        false,
+                                        Some(BdfStepError::StateBoundViolation(violation)),
+                                    );
                                 }
                             };
                             self.jac_factor = Some(finite_difference.factor);

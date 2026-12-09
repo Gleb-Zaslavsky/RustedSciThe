@@ -49,6 +49,32 @@ fn one_state_be(t_bound: f64, h: Option<f64>) -> BE {
 }
 
 #[test]
+fn sampled_output_resamples_retained_be_trajectory_without_solver_work() {
+    let mut solver = one_state_be(0.2, Some(0.1));
+    solver.try_solve().unwrap();
+    let before = solver.get_statistics();
+    let grid = SampleGrid::uniform(0.0, 0.2, 5).unwrap();
+    let (times, states) = solver.sample_on_grid(&grid).unwrap();
+    let after = solver.get_statistics();
+
+    for (actual, expected) in times.iter().zip([0.0, 0.05, 0.1, 0.15, 0.2]) {
+        assert!((actual - expected).abs() < 1e-14);
+    }
+    assert_eq!(states.shape(), (5, 1));
+    assert_eq!(before.residual_calls, after.residual_calls);
+    assert_eq!(before.jacobian_calls, after.jacobian_calls);
+    assert_eq!(solver.status(), BeStatus::Finished);
+    assert!((states[(0, 0)] - 1.0).abs() < 1e-14);
+    assert!((states[(2, 0)] - solver.trajectory().1[(1, 0)]).abs() < 1e-14);
+
+    let wrong_interval = SampleGrid::uniform(0.0, 1.0, 5).unwrap();
+    assert!(matches!(
+        solver.sample_on_grid(&wrong_interval),
+        Err(BeError::InvalidConfiguration(_))
+    ));
+}
+
+#[test]
 fn pre_cancelled_be_skips_callbacks_and_keeps_initial_result() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -230,6 +256,143 @@ fn nonautonomous_rhs(t: f64, _: &DVector<f64>) -> DVector<f64> {
 
 fn zero_scalar_jac(_: f64, _: &DVector<f64>) -> DMatrix<f64> {
     DMatrix::zeros(1, 1)
+}
+
+#[test]
+fn be_hard_bounds_reject_initial_state_before_any_callback() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut solver = BE::new();
+    solver
+        .try_set_native_initial(
+            vec!["y".to_string()],
+            "t".to_string(),
+            1e-10,
+            8,
+            Some(0.05),
+            0.0,
+            0.1,
+            DVector::from_vec(vec![-0.1]),
+            decay_rhs,
+            Some(decay_jac),
+        )
+        .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let callback_calls = Arc::clone(&calls);
+    solver.set_native_ode_callbacks(
+        move |_, y| {
+            callback_calls.fetch_add(1, Ordering::SeqCst);
+            -y
+        },
+        Some(decay_jac),
+    );
+    let bounds = IvpStateBounds::try_new(vec![Some(0.0)], vec![None]).unwrap();
+    let violation = solver
+        .try_set_state_bounds(Some(bounds))
+        .expect_err("initial value is outside the lower bound");
+    assert!(matches!(violation, BeError::StateBoundViolation(_)));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn be_hard_bounds_reject_newton_trial_before_rhs_at_that_state() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut solver = BE::new();
+    solver
+        .try_set_native_initial(
+            vec!["y".to_string()],
+            "t".to_string(),
+            1e-10,
+            8,
+            Some(1.0),
+            0.0,
+            1.0,
+            DVector::from_vec(vec![0.5]),
+            |_, _| DVector::from_vec(vec![-1.0]),
+            Some(zero_scalar_jac),
+        )
+        .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let callback_calls = Arc::clone(&calls);
+    solver.set_native_ode_callbacks(
+        move |_, y| {
+            assert!(
+                y[0] >= 0.0,
+                "RHS callback must not receive an out-of-bounds state"
+            );
+            callback_calls.fetch_add(1, Ordering::SeqCst);
+            DVector::from_vec(vec![-1.0])
+        },
+        Some(zero_scalar_jac),
+    );
+    solver
+        .try_set_state_bounds(Some(
+            IvpStateBounds::try_new(vec![Some(0.0)], vec![None]).unwrap(),
+        ))
+        .unwrap();
+
+    let error = solver
+        .try_solve()
+        .expect_err("Newton step crosses the lower bound");
+    assert!(matches!(
+        error,
+        BeError::Newton(NreError::StateBoundViolation(_))
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(solver.trajectory().0.as_slice(), &[0.0]);
+}
+
+#[test]
+fn be_heuristic_fd_probe_respects_bounds_before_rhs() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut solver = BE::new();
+    solver
+        .try_set_native_initial(
+            vec!["y".to_string()],
+            "t".to_string(),
+            1e-8,
+            8,
+            None,
+            0.0,
+            0.1,
+            DVector::from_vec(vec![1.0]),
+            decay_rhs,
+            None::<fn(f64, &DVector<f64>) -> DMatrix<f64>>,
+        )
+        .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let callback_calls = Arc::clone(&calls);
+    solver.set_native_ode_callbacks(
+        move |_, y| {
+            assert!(
+                y[0] <= 1.0,
+                "RHS callback must not receive an out-of-bounds state"
+            );
+            callback_calls.fetch_add(1, Ordering::SeqCst);
+            -y
+        },
+        None::<fn(f64, &DVector<f64>) -> DMatrix<f64>>,
+    );
+    solver
+        .try_set_state_bounds(Some(
+            IvpStateBounds::try_new(vec![None], vec![Some(1.0)]).unwrap(),
+        ))
+        .unwrap();
+
+    let error = solver
+        .try_solve()
+        .expect_err("FD perturbation crosses upper bound");
+    assert!(matches!(
+        error,
+        BeError::Newton(NreError::StateBoundViolation(_))
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(solver.trajectory().0.as_slice(), &[0.0]);
 }
 
 fn singular_newton_jac(_: f64, _: &DVector<f64>) -> DMatrix<f64> {
@@ -1979,4 +2142,218 @@ fn borrowed_trajectory_matches_legacy_owned_result() {
     assert_eq!(borrowed_states, owned_states.as_ref().unwrap());
     assert_eq!(borrowed_states.nrows(), borrowed_times.len());
     assert_eq!(borrowed_states.ncols(), 1);
+}
+
+#[test]
+fn backward_euler_terminal_event_stops_and_truncates_at_localized_root() {
+    use crate::numerical::ivp_events::IvpEventDirection;
+
+    let mut solver = BE::new();
+    solver
+        .try_set_initial(
+            vec![Expr::parse_expression("1")],
+            vec!["y".to_owned()],
+            "t".to_owned(),
+            1e-12,
+            8,
+            Some(0.25),
+            0.0,
+            1.0,
+            DVector::from_element(1, 0.0),
+        )
+        .unwrap();
+    solver
+        .try_set_events(
+            vec![
+                IvpEventDefinition::new(
+                    "slightly_later",
+                    Expr::parse_expression("y - 0.40000000005"),
+                    IvpEventDirection::Rising,
+                    true,
+                ),
+                IvpEventDefinition::new(
+                    "earliest",
+                    Expr::parse_expression("2*y - 0.8"),
+                    IvpEventDirection::Rising,
+                    true,
+                ),
+            ],
+            IvpEventOptions::try_new(1e-10, 64, 4).unwrap(),
+        )
+        .unwrap();
+
+    solver.try_solve().unwrap();
+
+    assert_eq!(solver.status(), BeStatus::StoppedByEvent);
+    assert_eq!(solver.event_occurrences().len(), 2);
+    let occurrence = &solver.event_occurrences()[0];
+    assert_eq!(occurrence.id, "earliest");
+    assert!(occurrence.terminal);
+    assert!((occurrence.time - 0.4).abs() <= 1e-10);
+    assert!((occurrence.state[0] - 0.4).abs() <= 1e-10);
+    let (times, states) = solver.trajectory();
+    assert_eq!(times[times.len() - 1], occurrence.time);
+    assert!((states[(states.nrows() - 1, 0)] - 0.4).abs() <= 1e-10);
+}
+
+#[test]
+fn backward_euler_event_history_is_fresh_for_each_solve() {
+    use crate::numerical::ivp_events::IvpEventDirection;
+
+    let mut solver = BE::new();
+    solver
+        .try_set_initial(
+            vec![Expr::parse_expression("1")],
+            vec!["y".to_owned()],
+            "t".to_owned(),
+            1e-12,
+            8,
+            Some(0.25),
+            0.0,
+            1.0,
+            DVector::from_element(1, 0.0),
+        )
+        .unwrap();
+    solver
+        .try_set_events(
+            vec![IvpEventDefinition::new(
+                "threshold",
+                Expr::parse_expression("y - 0.4"),
+                IvpEventDirection::Rising,
+                true,
+            )],
+            IvpEventOptions::try_new(1e-10, 64, 4).unwrap(),
+        )
+        .unwrap();
+
+    solver.try_solve().unwrap();
+    assert_eq!(solver.event_occurrences().len(), 1);
+    solver
+        .try_solve_with_initial_state(DVector::from_element(1, 0.0))
+        .unwrap();
+    assert_eq!(solver.event_occurrences().len(), 1);
+    assert!((solver.event_occurrences()[0].time - 0.4).abs() <= 1e-10);
+}
+
+#[test]
+fn backward_euler_zero_length_restart_clears_previous_event_attempt() {
+    use crate::numerical::ivp_events::IvpEventDirection;
+
+    let mut solver = BE::new();
+    solver
+        .try_set_initial(
+            vec![Expr::parse_expression("1")],
+            vec!["y".to_owned()],
+            "t".to_owned(),
+            1e-12,
+            8,
+            Some(0.25),
+            0.0,
+            1.0,
+            DVector::from_element(1, 0.0),
+        )
+        .unwrap();
+    solver
+        .try_set_events(
+            vec![IvpEventDefinition::new(
+                "threshold",
+                Expr::parse_expression("y - 0.4"),
+                IvpEventDirection::Rising,
+                true,
+            )],
+            IvpEventOptions::try_new(1e-10, 64, 4).unwrap(),
+        )
+        .unwrap();
+
+    solver.try_solve().unwrap();
+    assert_eq!(solver.event_occurrences().len(), 1);
+    let root_time = solver.event_occurrences()[0].time;
+    solver
+        .try_restart_with_initial_state(root_time, DVector::from_element(1, 0.4), root_time)
+        .unwrap();
+    solver.try_solve().unwrap();
+
+    assert_eq!(solver.status(), BeStatus::Finished);
+    assert!(solver.event_occurrences().is_empty());
+}
+
+#[test]
+fn backward_euler_without_events_keeps_the_regular_terminal_status() {
+    let mut solver = BE::new();
+    solver
+        .try_set_initial(
+            vec![Expr::parse_expression("1")],
+            vec!["y".to_owned()],
+            "t".to_owned(),
+            1e-12,
+            8,
+            Some(0.25),
+            0.0,
+            1.0,
+            DVector::from_element(1, 0.0),
+        )
+        .unwrap();
+    solver.try_solve().unwrap();
+    assert_eq!(solver.status(), BeStatus::Finished);
+    assert!(solver.event_occurrences().is_empty());
+}
+
+#[test]
+fn backward_euler_nonterminal_events_do_not_change_solver_work_or_solution() {
+    use crate::numerical::ivp_events::IvpEventDirection;
+
+    let make_solver = || {
+        let mut solver = BE::new();
+        solver
+            .try_set_initial(
+                vec![Expr::parse_expression("1")],
+                vec!["y".to_owned()],
+                "t".to_owned(),
+                1e-12,
+                8,
+                Some(0.25),
+                0.0,
+                1.0,
+                DVector::from_element(1, 0.0),
+            )
+            .unwrap();
+        solver
+            .try_set_telemetry_mode(BeTelemetryMode::Counters)
+            .unwrap();
+        solver
+    };
+
+    let mut baseline = make_solver();
+    baseline.try_solve().unwrap();
+    let mut monitored = make_solver();
+    monitored
+        .try_set_events(
+            vec![IvpEventDefinition::new(
+                "midpoint",
+                Expr::parse_expression("y - 0.5"),
+                IvpEventDirection::Rising,
+                false,
+            )],
+            IvpEventOptions::try_new(1e-10, 64, 4).unwrap(),
+        )
+        .unwrap();
+    monitored.try_solve().unwrap();
+
+    let baseline_stats = baseline.get_statistics();
+    let monitored_stats = monitored.get_statistics();
+    assert_eq!(
+        baseline_stats.residual_calls,
+        monitored_stats.residual_calls
+    );
+    assert_eq!(
+        baseline_stats.jacobian_calls,
+        monitored_stats.jacobian_calls
+    );
+    assert_eq!(
+        baseline_stats.nonlinear_solve_calls,
+        monitored_stats.nonlinear_solve_calls
+    );
+    assert_eq!(baseline.trajectory(), monitored.trajectory());
+    assert_eq!(monitored.event_occurrences().len(), 1);
+    assert!(!monitored.event_occurrences()[0].terminal);
 }

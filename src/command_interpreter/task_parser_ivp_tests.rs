@@ -31,6 +31,111 @@ fn lsode2_is_advertised_as_cooperatively_cancellable_for_single_solve_tasks() {
 }
 
 #[test]
+fn ivp_task_document_applies_state_bounds_and_localized_terminal_event() {
+    let input = r#"
+task
+solver: IVP
+method: Radau5
+
+equations
+arg: t
+unknowns: a, b, c
+rhs: -100*a, 100*a-4*b, 4*b
+
+initial_conditions
+t0: 0.0
+t_end: 1.0
+y0: 1.0, 0.0, 0.0
+
+solver_options
+rtol: 1e-8
+atol: 1e-10
+max_step: 0.05
+state_lower_bounds: 0.0, 0.0, 0.0
+state_upper_bounds: 1.0, 1.0, 1.0
+event_id: converted_mass
+event_expression: b+c-0.5
+event_direction: rising
+event_terminal: true
+event_time_tolerance: 1e-9
+event_max_localization_iterations: 80
+event_max_occurrences: 8
+"#;
+
+    let spec = parse_ivp_task_from_str(input).expect("bounded event IVP should parse");
+    assert!(spec.solver_options.event.is_some());
+    let result = run_ivp_task(spec).expect("native Radau event route should complete");
+    assert_eq!(result.status.as_deref(), Some("stopped_by_event"));
+    assert_eq!(result.status_code, Some(IvpRunStatus::StoppedByEvent));
+    let events = result
+        .event_occurrences
+        .expect("task result should carry requested event output");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].id, "converted_mass");
+    assert!(events[0].terminal);
+    assert!((events[0].state[1] + events[0].state[2] - 0.5).abs() < 1e-7);
+    assert!((result.t_result.unwrap()[0] - events[0].time).abs() < 1e-12);
+}
+
+#[test]
+fn ivp_task_parser_rejects_unsupported_or_ambiguous_constraint_combinations() {
+    let template = |method: &str, extra: &str| {
+        format!(
+            "task\nsolver: IVP\nmethod: {method}\n\nequations\narg: t\nunknowns: y\nrhs: -y\n\ninitial_conditions\nt0: 0\nt_end: 1\ny0: 1\n\nsolver_options\n{extra}"
+        )
+    };
+    let bdf_event = template(
+        "BDF",
+        "rtol: 1e-9\natol: 1e-12\nmax_step: 0.01\nevent_id: half_level\nevent_expression: y-0.5\nevent_direction: falling\nevent_terminal: true\nevent_time_tolerance: 1e-9\n",
+    );
+    let bdf_result = run_ivp_task(
+        parse_ivp_task_from_str(&bdf_event).expect("BDF event configuration should parse"),
+    )
+    .expect("BDF terminal event should finish the task successfully");
+    assert_eq!(bdf_result.status.as_deref(), Some("stopped_by_event"));
+    assert_eq!(bdf_result.status_code, Some(IvpRunStatus::StoppedByEvent));
+    let occurrences = bdf_result
+        .event_occurrences
+        .expect("BDF task should publish its event occurrence");
+    assert_eq!(occurrences.len(), 1);
+    assert!(occurrences[0].terminal);
+    assert!((occurrences[0].time - std::f64::consts::LN_2).abs() < 2e-7);
+
+    let nonstiff_bounds = template("RK45", "state_lower_bounds: 0\n");
+    assert!(matches!(
+        parse_ivp_task_from_str(&nonstiff_bounds),
+        Err(IvpTaskError::UnsupportedOption { .. })
+    ));
+
+    let missing_expression = template("Radau5", "event_direction: rising\n");
+    let missing_expression_error = parse_ivp_task_from_str(&missing_expression).unwrap_err();
+    match missing_expression_error {
+        IvpTaskError::MissingField { field, .. } => assert_eq!(field, "event_expression"),
+        other => panic!("expected missing event expression, got {other}"),
+    }
+
+    let wrong_bounds = template("Radau5", "state_lower_bounds: 0, 0\n");
+    assert!(matches!(
+        parse_ivp_task_from_str(&wrong_bounds),
+        Err(IvpTaskError::InvalidConfiguration { .. })
+    ));
+
+    let excessive_event_budget = template(
+        "Radau5",
+        "event_expression: y-0.5\nevent_max_occurrences: 4097\n",
+    );
+    let excessive_budget_result = parse_ivp_task_from_str(&excessive_event_budget);
+    assert!(
+        matches!(
+            &excessive_budget_result,
+            Err(IvpTaskError::SymbolDiagnostic { message, .. })
+                if message.contains("event_max_occurrences") && message.contains("4096")
+        ),
+        "unexpected excessive event budget result: {excessive_budget_result:?}"
+    );
+}
+
+#[test]
 fn ivp_task_parser_preserves_symbolic_model_for_continuation() {
     let input = r#"
 task

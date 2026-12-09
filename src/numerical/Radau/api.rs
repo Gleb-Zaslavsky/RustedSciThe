@@ -11,6 +11,13 @@ use std::path::PathBuf;
 
 use nalgebra::{DMatrix, DVector};
 
+use crate::numerical::interpolation::trajectory_sampling::SampleGrid;
+use crate::numerical::ivp_constraints::{
+    IvpStateBoundViolation, IvpStateBounds, IvpStateBoundsConfigError,
+};
+use crate::numerical::ivp_events::{
+    IvpEventDefinition, IvpEventMonitor, IvpEventOccurrence, IvpEventOptions, PreparedIvpEvents,
+};
 use crate::numerical::logging::{SolverLogGuard, SolverLogLevel};
 use crate::symbolic::codegen::codegen_aot_driver::AotCodegenBackend;
 use crate::symbolic::codegen::codegen_aot_resolution::AotResolver;
@@ -437,6 +444,7 @@ fn symbolic_substitution_error(error: SymbolicSystemError) -> RadauError {
 pub enum RadauErrorKind {
     Cancelled,
     Configuration,
+    StateBounds,
     SymbolicSubstitution,
     Callback,
     NonFiniteCallback,
@@ -449,6 +457,7 @@ pub enum RadauErrorKind {
     Workspace,
     LinearSolve,
     Output,
+    Event,
     Aot,
 }
 
@@ -471,6 +480,7 @@ pub struct RadauError {
     kind: RadauErrorKind,
     message: String,
     stage: Option<RadauErrorStage>,
+    state_bound_violation: Option<IvpStateBoundViolation>,
 }
 
 impl RadauError {
@@ -483,12 +493,47 @@ impl RadauError {
         self.stage
     }
 
+    /// Return the exact component violation for a hard-bounds failure.
+    pub fn state_bound_violation(&self) -> Option<IvpStateBoundViolation> {
+        self.state_bound_violation
+    }
+
+    fn state_bounds_configuration(error: IvpStateBoundsConfigError) -> Self {
+        Self {
+            kind: RadauErrorKind::Configuration,
+            message: error.to_string(),
+            stage: Some(RadauErrorStage::Preparation),
+            state_bound_violation: None,
+        }
+    }
+
     fn symbolic_substitution(message: String) -> Self {
         Self {
             kind: RadauErrorKind::SymbolicSubstitution,
             message,
             stage: None,
+            state_bound_violation: None,
         }
+    }
+}
+
+fn validate_initial_state_bounds(
+    bounds: Option<&IvpStateBounds>,
+    t0: f64,
+    y0: &[f64],
+) -> Result<(), RadauError> {
+    if let Some(violation) = bounds.and_then(|bounds| bounds.violation(t0, y0)) {
+        return Err(InternalError::StateBoundViolation(violation).into());
+    }
+    Ok(())
+}
+
+fn event_setup_error(message: String) -> RadauError {
+    RadauError {
+        kind: RadauErrorKind::Event,
+        message,
+        stage: Some(RadauErrorStage::Preparation),
+        state_bound_violation: None,
     }
 }
 
@@ -504,6 +549,7 @@ impl From<InternalError> for RadauError {
     fn from(error: InternalError) -> Self {
         let kind = match &error {
             InternalError::InvalidConfiguration(_) => RadauErrorKind::Configuration,
+            InternalError::StateBoundViolation(_) => RadauErrorKind::StateBounds,
             InternalError::Callback { .. } => RadauErrorKind::Callback,
             InternalError::NonFiniteCallback { .. } => RadauErrorKind::NonFiniteCallback,
             InternalError::ShapeMismatch { .. } => RadauErrorKind::Shape,
@@ -519,6 +565,7 @@ impl From<InternalError> for RadauError {
             InternalError::OutputNotAvailable
             | InternalError::OutputTimeOutsideInterval { .. }
             | InternalError::InvalidDenseOutput => RadauErrorKind::Output,
+            InternalError::EventProcessing(_) => RadauErrorKind::Event,
         };
         let stage = match &error {
             InternalError::Callback { stage, .. }
@@ -538,6 +585,10 @@ impl From<InternalError> for RadauError {
             kind,
             message: error.to_string(),
             stage,
+            state_bound_violation: match error {
+                InternalError::StateBoundViolation(violation) => Some(violation),
+                _ => None,
+            },
         }
     }
 }
@@ -916,11 +967,21 @@ pub struct RadauSolution {
     pub attempts: usize,
     pub accepted_steps: usize,
     pub rejected_steps: usize,
+    event_occurrences: Vec<IvpEventOccurrence>,
+    termination_reason: RadauTerminationReason,
     output: RadauOutput,
     telemetry: RadauTelemetryReport,
 }
 
 impl RadauSolution {
+    pub fn event_occurrences(&self) -> &[IvpEventOccurrence] {
+        &self.event_occurrences
+    }
+
+    pub fn termination_reason(&self) -> RadauTerminationReason {
+        self.termination_reason
+    }
+
     pub fn telemetry(&self) -> &RadauTelemetryReport {
         &self.telemetry
     }
@@ -977,12 +1038,21 @@ impl RadauSolution {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RadauTerminationReason {
+    IntervalCompleted,
+    TerminalEvent,
+}
+
 /// Prepared, reusable symbolic Radau model.
 pub struct RadauSolver {
     callbacks: PreparedSymbolicCallbacks,
     config: InternalConfig,
     aot: Option<RadauAotConfig>,
     parameter_count: usize,
+    event_independent_variable: String,
+    event_state_names: Vec<String>,
+    event_parameter_names: Vec<String>,
     preparation_telemetry: RadauTelemetry,
     last_solve_telemetry: Option<RadauTelemetryReport>,
     last_failure_snapshot: Option<RadauFailureSnapshot>,
@@ -1031,6 +1101,7 @@ impl RadauNativeSolver {
                 kind: RadauErrorKind::Unsupported,
                 message: "native Radau callbacks currently require Dense layout".to_owned(),
                 stage: None,
+                state_bound_violation: None,
             });
         }
         let logging_level = config.logging_level;
@@ -1053,18 +1124,54 @@ impl RadauNativeSolver {
 
     /// Solve from the supplied initial state, using analytic or FD Jacobians.
     pub fn solve(&mut self, y0: &[f64]) -> Result<RadauSolution, RadauError> {
+        self.solve_inner(y0, None)
+    }
+
+    /// Solve from the supplied initial state while enforcing component bounds
+    /// before every native residual/Jacobian invocation and FD probe.
+    pub fn solve_with_state_bounds(
+        &mut self,
+        y0: &[f64],
+        bounds: &IvpStateBounds,
+    ) -> Result<RadauSolution, RadauError> {
+        bounds
+            .validate_dimension(y0.len())
+            .map_err(RadauError::state_bounds_configuration)?;
+        self.solve_inner(y0, Some(bounds))
+    }
+
+    fn solve_inner(
+        &mut self,
+        y0: &[f64],
+        bounds: Option<&IvpStateBounds>,
+    ) -> Result<RadauSolution, RadauError> {
+        if let Some(bounds) = bounds {
+            validate_initial_state_bounds(Some(bounds), self.config.t0, y0)?;
+        }
         let _logging_scope = SolverLogGuard::enter(self.logging_level);
         crate::numerical::logging::solver_info!("Radau native solve started");
-        let mut residual = NativeResidualCallback::new(self.residual.clone());
+        let mut residual = match bounds {
+            Some(bounds) => NativeResidualCallback::with_bounds(self.residual.clone(), bounds),
+            None => NativeResidualCallback::new(self.residual.clone()),
+        };
         let mut jacobian = match self.jacobian.clone() {
-            Some(callback) => {
-                NativeJacobianAdapter::Analytic(AnalyticJacobianCallback::new(callback))
-            }
-            None => NativeJacobianAdapter::FiniteDifference(FiniteDifferenceJacobianCallback::new(
-                self.residual.clone(),
-                self.config.atol,
-                self.config.telemetry != InternalTelemetryMode::Off,
-            )),
+            Some(callback) => NativeJacobianAdapter::Analytic(match bounds {
+                Some(bounds) => AnalyticJacobianCallback::with_bounds(callback, bounds),
+                None => AnalyticJacobianCallback::new(callback),
+            }),
+            None => NativeJacobianAdapter::FiniteDifference(match bounds {
+                Some(bounds) => FiniteDifferenceJacobianCallback::with_bounds(
+                    self.residual.clone(),
+                    self.config.atol,
+                    self.config.telemetry != InternalTelemetryMode::Off,
+                    bounds,
+                ),
+                None => FiniteDifferenceJacobianCallback::new(
+                    self.residual.clone(),
+                    self.config.atol,
+                    self.config.telemetry != InternalTelemetryMode::Off,
+                ),
+            }),
         };
         let solve_result = try_solve_dense_with_callbacks_with_output(
             &self.config,
@@ -1089,6 +1196,8 @@ impl RadauNativeSolver {
             attempts: result.attempts,
             accepted_steps: result.accepted_steps,
             rejected_steps: result.rejected_steps,
+            event_occurrences: Vec::new(),
+            termination_reason: RadauTerminationReason::IntervalCompleted,
             output,
             telemetry: RadauTelemetryReport::from_internal(&telemetry),
         };
@@ -1108,17 +1217,57 @@ impl RadauNativeSolver {
         y0: &[f64],
         cancellation: &CancellationToken,
     ) -> Result<RadauSolution, RadauCancellationError> {
+        self.solve_with_optional_bounds_and_cancellation(y0, None, cancellation)
+    }
+
+    /// Cancellation-aware native solve with hard bounds. Initial-state
+    /// validation takes precedence over a pre-start cancellation request.
+    pub fn solve_with_state_bounds_and_cancellation_token(
+        &mut self,
+        y0: &[f64],
+        bounds: &IvpStateBounds,
+        cancellation: &CancellationToken,
+    ) -> Result<RadauSolution, RadauCancellationError> {
+        bounds
+            .validate_dimension(y0.len())
+            .map_err(RadauError::state_bounds_configuration)
+            .map_err(RadauCancellationError::Solver)?;
+        self.solve_with_optional_bounds_and_cancellation(y0, Some(bounds), cancellation)
+    }
+
+    fn solve_with_optional_bounds_and_cancellation(
+        &mut self,
+        y0: &[f64],
+        bounds: Option<&IvpStateBounds>,
+        cancellation: &CancellationToken,
+    ) -> Result<RadauSolution, RadauCancellationError> {
+        if let Some(bounds) = bounds {
+            validate_initial_state_bounds(Some(bounds), self.config.t0, y0)
+                .map_err(RadauCancellationError::Solver)?;
+        }
         let _logging_scope = SolverLogGuard::enter(self.logging_level);
-        let mut residual = NativeResidualCallback::new(self.residual.clone());
+        let mut residual = match bounds {
+            Some(bounds) => NativeResidualCallback::with_bounds(self.residual.clone(), bounds),
+            None => NativeResidualCallback::new(self.residual.clone()),
+        };
         let mut jacobian = match self.jacobian.clone() {
-            Some(callback) => {
-                NativeJacobianAdapter::Analytic(AnalyticJacobianCallback::new(callback))
-            }
-            None => NativeJacobianAdapter::FiniteDifference(FiniteDifferenceJacobianCallback::new(
-                self.residual.clone(),
-                self.config.atol,
-                self.config.telemetry != InternalTelemetryMode::Off,
-            )),
+            Some(callback) => NativeJacobianAdapter::Analytic(match bounds {
+                Some(bounds) => AnalyticJacobianCallback::with_bounds(callback, bounds),
+                None => AnalyticJacobianCallback::new(callback),
+            }),
+            None => NativeJacobianAdapter::FiniteDifference(match bounds {
+                Some(bounds) => FiniteDifferenceJacobianCallback::with_bounds(
+                    self.residual.clone(),
+                    self.config.atol,
+                    self.config.telemetry != InternalTelemetryMode::Off,
+                    bounds,
+                ),
+                None => FiniteDifferenceJacobianCallback::new(
+                    self.residual.clone(),
+                    self.config.atol,
+                    self.config.telemetry != InternalTelemetryMode::Off,
+                ),
+            }),
         };
         let (solve_result, mut telemetry) =
             try_solve_dense_with_callbacks_with_output_and_cancellation(
@@ -1140,6 +1289,8 @@ impl RadauNativeSolver {
                 attempts: result.attempts,
                 accepted_steps: result.accepted_steps,
                 rejected_steps: result.rejected_steps,
+                event_occurrences: Vec::new(),
+                termination_reason: RadauTerminationReason::IntervalCompleted,
                 output,
                 telemetry,
             }),
@@ -1155,9 +1306,12 @@ impl RadauNativeSolver {
 
     /// Change the integration interval while retaining callback closures.
     pub fn restart(&mut self, t0: f64, t_bound: f64) -> Result<(), RadauError> {
-        self.config.t0 = t0;
-        self.config.t_bound = t_bound;
-        self.config.validate().map_err(RadauError::from)
+        let mut candidate = self.config.clone();
+        candidate.t0 = t0;
+        candidate.t_bound = t_bound;
+        candidate.validate().map_err(RadauError::from)?;
+        self.config = candidate;
+        Ok(())
     }
 
     /// Return the public configuration represented by this native model.
@@ -1232,6 +1386,7 @@ impl RadauSolver {
                     kind: RadauErrorKind::Configuration,
                     message,
                     stage: None,
+                    state_bound_violation: None,
                 })?,
             )
         } else {
@@ -1252,6 +1407,7 @@ impl RadauSolver {
                 kind: RadauErrorKind::Configuration,
                 message,
                 stage: None,
+                state_bound_violation: None,
             })?;
         }
         let logging_level = config.logging_level;
@@ -1261,8 +1417,12 @@ impl RadauSolver {
             kind: RadauErrorKind::Configuration,
             message: "a symbolic frontend is required".to_owned(),
             stage: None,
+            state_bound_violation: None,
         })?;
         let parameter_count = problem.parameters.len();
+        let event_independent_variable = problem.independent_variable.clone();
+        let event_state_names = problem.variables.clone();
+        let event_parameter_names = problem.parameters.clone();
         let mut preparation_telemetry = RadauTelemetry::new(config.telemetry.into_internal());
         let mut stored_aot = config.aot.clone();
         let callbacks = if config.execution == RadauExecution::Aot {
@@ -1270,6 +1430,7 @@ impl RadauSolver {
                 kind: RadauErrorKind::Unsupported,
                 message: "Radau AOT configuration is missing".to_owned(),
                 stage: None,
+                state_bound_violation: None,
             })?;
             let prepared_aot = AotPlan::prepare_with_policy(
                 assembly,
@@ -1360,6 +1521,9 @@ impl RadauSolver {
             config: internal,
             aot: stored_aot,
             parameter_count,
+            event_independent_variable,
+            event_state_names,
+            event_parameter_names,
             preparation_telemetry,
             last_solve_telemetry: None,
             last_failure_snapshot: None,
@@ -1418,10 +1582,98 @@ impl RadauSolver {
         y0: &[f64],
         parameters: &[f64],
     ) -> Result<RadauSolution, RadauError> {
+        self.try_solve_with_optional_parameter_values_and_state_bounds(y0, parameters, None, None)
+    }
+
+    /// Solve with component-wise hard state limits. Every residual/Jacobian
+    /// callback input, including a finite-difference perturbation, is checked
+    /// before the symbolic evaluator runs; no state is clipped or retried.
+    pub fn try_solve_with_parameter_values_and_state_bounds(
+        &mut self,
+        y0: &[f64],
+        parameters: &[f64],
+        bounds: &IvpStateBounds,
+    ) -> Result<RadauSolution, RadauError> {
+        self.try_solve_with_optional_parameter_values_and_state_bounds(
+            y0,
+            parameters,
+            Some(bounds),
+            None,
+        )
+    }
+
+    /// Prepare event expressions against this model's declared symbolic names.
+    /// Event evaluation currently uses its own prepared Expr/Lambdify route,
+    /// independent of the RHS frontend or AOT callback artifact.
+    pub fn prepare_events(
+        &self,
+        definitions: Vec<IvpEventDefinition>,
+        options: IvpEventOptions,
+    ) -> Result<IvpEventMonitor, RadauError> {
+        let prepared = PreparedIvpEvents::prepare(
+            definitions,
+            &self.event_independent_variable,
+            &self.event_state_names,
+            &self.event_parameter_names,
+        )
+        .map_err(|error| event_setup_error(error.to_string()))?;
+        IvpEventMonitor::new(
+            prepared,
+            options,
+            &vec![0.0; self.parameter_count],
+            self.event_state_names.len(),
+        )
+        .map_err(|error| event_setup_error(error.to_string()))
+    }
+
+    /// Solve with a previously prepared event monitor. Numeric event
+    /// parameters are rebound for this attempt; event expressions are not
+    /// rebuilt. Terminal hits stop at the localized accepted-trajectory state.
+    pub fn try_solve_with_prepared_events(
+        &mut self,
+        y0: &[f64],
+        parameters: &[f64],
+        events: &mut IvpEventMonitor,
+    ) -> Result<RadauSolution, RadauError> {
+        self.try_solve_with_optional_parameter_values_and_state_bounds(
+            y0,
+            parameters,
+            None,
+            Some(events),
+        )
+    }
+
+    /// Event-aware solve with hard state bounds. Bounds guard native callback
+    /// inputs; event expressions are evaluated only on accepted dense output.
+    pub fn try_solve_with_prepared_events_and_state_bounds(
+        &mut self,
+        y0: &[f64],
+        parameters: &[f64],
+        events: &mut IvpEventMonitor,
+        bounds: &IvpStateBounds,
+    ) -> Result<RadauSolution, RadauError> {
+        self.try_solve_with_optional_parameter_values_and_state_bounds(
+            y0,
+            parameters,
+            Some(bounds),
+            Some(events),
+        )
+    }
+
+    fn try_solve_with_optional_parameter_values_and_state_bounds(
+        &mut self,
+        y0: &[f64],
+        parameters: &[f64],
+        bounds: Option<&IvpStateBounds>,
+        mut events: Option<&mut IvpEventMonitor>,
+    ) -> Result<RadauSolution, RadauError> {
         let _logging_scope = SolverLogGuard::enter(self.logging_level);
         crate::numerical::logging::solver_info!("Radau solve started");
         self.last_solve_telemetry = None;
         self.last_failure_snapshot = None;
+        if let Some(events) = events.as_deref_mut() {
+            events.reset_attempt();
+        }
         if parameters.len() != self.parameter_count {
             return Err(RadauError {
                 kind: RadauErrorKind::Shape,
@@ -1431,10 +1683,23 @@ impl RadauSolver {
                     parameters.len()
                 ),
                 stage: None,
+                state_bound_violation: None,
             });
         }
+        if let Some(bounds) = bounds {
+            bounds
+                .validate_dimension(y0.len())
+                .map_err(RadauError::state_bounds_configuration)?;
+        }
+        if let Some(events) = events.as_deref_mut() {
+            events
+                .set_parameters(parameters)
+                .map_err(|error| event_setup_error(error.to_string()))?;
+        }
+        validate_initial_state_bounds(bounds, self.config.t0, y0)?;
         let mut session = self.callbacks.session_with_telemetry(self.config.telemetry);
         session.set_jacobian_policy(self.config.jacobian_source, self.config.atol);
+        session.set_state_bounds(bounds);
         session
             .rebind_parameters(parameters)
             .map_err(RadauError::from)?;
@@ -1445,6 +1710,7 @@ impl RadauSolver {
             y0,
             None,
             &mut failure_state,
+            events,
         )
         .map_err(RadauError::from);
         session.absorb_runtime_telemetry();
@@ -1478,6 +1744,15 @@ impl RadauSolver {
         }
     }
 
+    /// Solve a parameter-free symbolic Radau problem with hard state bounds.
+    pub fn try_solve_with_state_bounds(
+        &mut self,
+        y0: &[f64],
+        bounds: &IvpStateBounds,
+    ) -> Result<RadauSolution, RadauError> {
+        self.try_solve_with_parameter_values_and_state_bounds(y0, &[], bounds)
+    }
+
     /// Solve with cooperative cancellation at accepted-step boundaries.
     ///
     /// A cancelled solve returns the last committed `(t, y)` and its telemetry
@@ -1489,9 +1764,204 @@ impl RadauSolver {
         parameters: &[f64],
         cancellation: &CancellationToken,
     ) -> Result<RadauSolution, RadauCancellationError> {
+        self.try_solve_with_optional_cancellation_and_state_bounds(
+            y0,
+            parameters,
+            None,
+            cancellation,
+            None,
+        )
+    }
+
+    /// Symbolic solve with both a cancellation token and component-wise hard
+    /// bounds. Bounds are checked before the pre-start cancellation check and
+    /// before every symbolic callback, including finite-difference probes.
+    pub fn try_solve_with_cancellation_and_state_bounds(
+        &mut self,
+        y0: &[f64],
+        parameters: &[f64],
+        bounds: &IvpStateBounds,
+        cancellation: &CancellationToken,
+    ) -> Result<RadauSolution, RadauCancellationError> {
+        self.try_solve_with_optional_cancellation_and_state_bounds(
+            y0,
+            parameters,
+            Some(bounds),
+            cancellation,
+            None,
+        )
+    }
+
+    /// Cancellation-aware solve using an already prepared event monitor.
+    /// Events are evaluated only on accepted collocation segments.
+    pub fn try_solve_with_prepared_events_and_cancellation(
+        &mut self,
+        y0: &[f64],
+        parameters: &[f64],
+        events: &mut IvpEventMonitor,
+        cancellation: &CancellationToken,
+    ) -> Result<RadauSolution, RadauCancellationError> {
+        self.try_solve_with_optional_cancellation_and_state_bounds(
+            y0,
+            parameters,
+            None,
+            cancellation,
+            Some(events),
+        )
+    }
+
+    /// Cancellation-aware event solve with hard state bounds.
+    pub fn try_solve_with_prepared_events_and_state_bounds_and_cancellation(
+        &mut self,
+        y0: &[f64],
+        parameters: &[f64],
+        events: &mut IvpEventMonitor,
+        bounds: &IvpStateBounds,
+        cancellation: &CancellationToken,
+    ) -> Result<RadauSolution, RadauCancellationError> {
+        self.try_solve_with_optional_cancellation_and_state_bounds(
+            y0,
+            parameters,
+            Some(bounds),
+            cancellation,
+            Some(events),
+        )
+    }
+
+    /// Run one cancellation-aware fresh segment on a candidate interval.
+    /// The configured interval is committed only if the segment completes.
+    pub fn try_solve_with_cancellation_in_interval(
+        &mut self,
+        t0: f64,
+        y0: &[f64],
+        t_bound: f64,
+        parameters: &[f64],
+        cancellation: &CancellationToken,
+    ) -> Result<RadauSolution, RadauCancellationError> {
+        self.try_solve_with_cancellation_and_state_bounds_in_interval_inner(
+            t0,
+            y0,
+            t_bound,
+            parameters,
+            None,
+            None,
+            cancellation,
+        )
+    }
+
+    /// Cancellation-aware fresh segment on a candidate interval with hard
+    /// bounds. Failed/cancelled attempts leave the prior interval configured.
+    pub fn try_solve_with_cancellation_and_state_bounds_in_interval(
+        &mut self,
+        t0: f64,
+        y0: &[f64],
+        t_bound: f64,
+        parameters: &[f64],
+        bounds: &IvpStateBounds,
+        cancellation: &CancellationToken,
+    ) -> Result<RadauSolution, RadauCancellationError> {
+        self.try_solve_with_cancellation_and_state_bounds_in_interval_inner(
+            t0,
+            y0,
+            t_bound,
+            parameters,
+            Some(bounds),
+            None,
+            cancellation,
+        )
+    }
+
+    /// Cancellation-aware event segment on a candidate interval. The event
+    /// monitor remains attempt-scoped, while the configured interval is
+    /// committed only when the segment succeeds.
+    pub fn try_solve_with_prepared_events_and_cancellation_in_interval(
+        &mut self,
+        t0: f64,
+        y0: &[f64],
+        t_bound: f64,
+        parameters: &[f64],
+        events: &mut IvpEventMonitor,
+        cancellation: &CancellationToken,
+    ) -> Result<RadauSolution, RadauCancellationError> {
+        self.try_solve_with_cancellation_and_state_bounds_in_interval_inner(
+            t0,
+            y0,
+            t_bound,
+            parameters,
+            None,
+            Some(events),
+            cancellation,
+        )
+    }
+
+    /// Cancellation-aware event segment with hard state bounds. Failed or
+    /// cancelled attempts leave the prior configured interval unchanged.
+    pub fn try_solve_with_prepared_events_and_state_bounds_and_cancellation_in_interval(
+        &mut self,
+        t0: f64,
+        y0: &[f64],
+        t_bound: f64,
+        parameters: &[f64],
+        events: &mut IvpEventMonitor,
+        bounds: &IvpStateBounds,
+        cancellation: &CancellationToken,
+    ) -> Result<RadauSolution, RadauCancellationError> {
+        self.try_solve_with_cancellation_and_state_bounds_in_interval_inner(
+            t0,
+            y0,
+            t_bound,
+            parameters,
+            Some(bounds),
+            Some(events),
+            cancellation,
+        )
+    }
+
+    fn try_solve_with_cancellation_and_state_bounds_in_interval_inner(
+        &mut self,
+        t0: f64,
+        y0: &[f64],
+        t_bound: f64,
+        parameters: &[f64],
+        bounds: Option<&IvpStateBounds>,
+        events: Option<&mut IvpEventMonitor>,
+        cancellation: &CancellationToken,
+    ) -> Result<RadauSolution, RadauCancellationError> {
+        let previous_config = self.config.clone();
+        let mut candidate = previous_config.clone();
+        candidate.t0 = t0;
+        candidate.t_bound = t_bound;
+        if let Err(error) = candidate.validate() {
+            return Err(RadauCancellationError::Solver(error.into()));
+        }
+        self.config = candidate;
+        let result = self.try_solve_with_optional_cancellation_and_state_bounds(
+            y0,
+            parameters,
+            bounds,
+            cancellation,
+            events,
+        );
+        if result.is_err() {
+            self.config = previous_config;
+        }
+        result
+    }
+
+    fn try_solve_with_optional_cancellation_and_state_bounds(
+        &mut self,
+        y0: &[f64],
+        parameters: &[f64],
+        bounds: Option<&IvpStateBounds>,
+        cancellation: &CancellationToken,
+        mut events: Option<&mut IvpEventMonitor>,
+    ) -> Result<RadauSolution, RadauCancellationError> {
         let _logging_scope = SolverLogGuard::enter(self.logging_level);
         self.last_solve_telemetry = None;
         self.last_failure_snapshot = None;
+        if let Some(events) = events.as_deref_mut() {
+            events.reset_attempt();
+        }
         if parameters.len() != self.parameter_count {
             return Err(RadauCancellationError::Solver(RadauError {
                 kind: RadauErrorKind::Shape,
@@ -1501,10 +1971,25 @@ impl RadauSolver {
                     parameters.len()
                 ),
                 stage: None,
+                state_bound_violation: None,
             }));
+        }
+        if let Some(bounds) = bounds {
+            bounds
+                .validate_dimension(y0.len())
+                .map_err(RadauError::state_bounds_configuration)
+                .map_err(RadauCancellationError::Solver)?;
+        }
+        validate_initial_state_bounds(bounds, self.config.t0, y0)
+            .map_err(RadauCancellationError::Solver)?;
+        if let Some(events) = events.as_deref_mut() {
+            events.set_parameters(parameters).map_err(|error| {
+                RadauCancellationError::Solver(event_setup_error(error.to_string()))
+            })?;
         }
         let mut session = self.callbacks.session_with_telemetry(self.config.telemetry);
         session.set_jacobian_policy(self.config.jacobian_source, self.config.atol);
+        session.set_state_bounds(bounds);
         session
             .rebind_parameters(parameters)
             .map_err(|error| RadauCancellationError::Solver(error.into()))?;
@@ -1515,6 +2000,7 @@ impl RadauSolver {
             y0,
             Some(cancellation),
             &mut failure_state,
+            events,
         );
         session.absorb_runtime_telemetry();
         let telemetry = RadauTelemetryReport::from_internal_pair(
@@ -1547,8 +2033,74 @@ impl RadauSolver {
         t_bound: f64,
         parameters: &[f64],
     ) -> Result<RadauSolution, RadauError> {
+        let previous_config = self.config.clone();
         self.restart(t0, t_bound)?;
-        self.try_solve_with_parameter_values(y0, parameters)
+        let result = self.try_solve_with_parameter_values(y0, parameters);
+        if result.is_err() {
+            self.config = previous_config;
+        }
+        result
+    }
+
+    /// Starts a fresh solve over a candidate interval while enforcing hard
+    /// component-wise state bounds. The configured interval is restored if
+    /// validation or integration fails.
+    pub fn try_solve_with_parameter_values_and_state_bounds_in_interval(
+        &mut self,
+        t0: f64,
+        y0: &[f64],
+        t_bound: f64,
+        parameters: &[f64],
+        bounds: &IvpStateBounds,
+    ) -> Result<RadauSolution, RadauError> {
+        let previous_config = self.config.clone();
+        self.restart(t0, t_bound)?;
+        let result = self.try_solve_with_parameter_values_and_state_bounds(y0, parameters, bounds);
+        if result.is_err() {
+            self.config = previous_config;
+        }
+        result
+    }
+
+    /// Run one fresh event-aware segment on a candidate interval. The event
+    /// monitor records this attempt; the configured interval is committed only
+    /// when integration reaches the interval end or a terminal event.
+    pub fn try_solve_with_prepared_events_in_interval(
+        &mut self,
+        t0: f64,
+        y0: &[f64],
+        t_bound: f64,
+        parameters: &[f64],
+        events: &mut IvpEventMonitor,
+    ) -> Result<RadauSolution, RadauError> {
+        let previous_config = self.config.clone();
+        self.restart(t0, t_bound)?;
+        let result = self.try_solve_with_prepared_events(y0, parameters, events);
+        if result.is_err() {
+            self.config = previous_config;
+        }
+        result
+    }
+
+    /// Event-aware segment with hard bounds and transactional interval
+    /// publication. Bounds and event checks retain their native ordering.
+    pub fn try_solve_with_prepared_events_and_state_bounds_in_interval(
+        &mut self,
+        t0: f64,
+        y0: &[f64],
+        t_bound: f64,
+        parameters: &[f64],
+        events: &mut IvpEventMonitor,
+        bounds: &IvpStateBounds,
+    ) -> Result<RadauSolution, RadauError> {
+        let previous_config = self.config.clone();
+        self.restart(t0, t_bound)?;
+        let result =
+            self.try_solve_with_prepared_events_and_state_bounds(y0, parameters, events, bounds);
+        if result.is_err() {
+            self.config = previous_config;
+        }
+        result
     }
 
     /// Compatibility alias for [`Self::try_solve_with_parameter_values`].
@@ -1583,9 +2135,12 @@ impl RadauSolver {
 
     /// Change the integration interval while retaining prepared callbacks.
     pub fn restart(&mut self, t0: f64, t_bound: f64) -> Result<(), RadauError> {
-        self.config.t0 = t0;
-        self.config.t_bound = t_bound;
-        self.config.validate().map_err(RadauError::from)
+        let mut candidate = self.config.clone();
+        candidate.t0 = t0;
+        candidate.t_bound = t_bound;
+        candidate.validate().map_err(RadauError::from)?;
+        self.config = candidate;
+        Ok(())
     }
 
     fn solution(
@@ -1600,6 +2155,12 @@ impl RadauSolver {
             attempts: result.attempts,
             accepted_steps: result.accepted_steps,
             rejected_steps: result.rejected_steps,
+            event_occurrences: result.event_occurrences,
+            termination_reason: if result.stopped_by_terminal_event {
+                RadauTerminationReason::TerminalEvent
+            } else {
+                RadauTerminationReason::IntervalCompleted
+            },
             output,
             telemetry,
         }
@@ -1607,6 +2168,24 @@ impl RadauSolver {
 }
 
 impl RadauConfig {
+    /// Configure native Radau dense-output sampling on a validated grid.
+    ///
+    /// The grid's declared interval must exactly match this configuration's
+    /// integration interval. Sampling does not constrain adaptive step sizes.
+    pub fn with_sample_grid(mut self, grid: &SampleGrid) -> Result<Self, RadauSampleGridError> {
+        let (grid_start, grid_end) = grid.interval();
+        if grid_start != self.t0 || grid_end != self.t_bound {
+            return Err(RadauSampleGridError::IntervalMismatch {
+                config_start: self.t0,
+                config_end: self.t_bound,
+                grid_start,
+                grid_end,
+            });
+        }
+        self.output = RadauOutputPolicy::Sampled(grid.times().to_vec());
+        Ok(self)
+    }
+
     /// Set solver logging independently of telemetry collection.
     pub fn with_logging_level(mut self, level: SolverLogLevel) -> Self {
         self.logging_level = level;
@@ -1673,6 +2252,36 @@ impl RadauConfig {
         }
     }
 }
+
+/// Configuration error when a shared sample grid does not match Radau's
+/// configured integration interval.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RadauSampleGridError {
+    IntervalMismatch {
+        config_start: f64,
+        config_end: f64,
+        grid_start: f64,
+        grid_end: f64,
+    },
+}
+
+impl fmt::Display for RadauSampleGridError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::IntervalMismatch {
+                config_start,
+                config_end,
+                grid_start,
+                grid_end,
+            } => write!(
+                f,
+                "sample grid interval [{grid_start}, {grid_end}] does not match Radau interval [{config_start}, {config_end}]"
+            ),
+        }
+    }
+}
+
+impl Error for RadauSampleGridError {}
 
 impl RadauExecutionPolicy {
     fn into_internal(self) -> IvpLambdifyExecutionPolicy {
@@ -1780,6 +2389,27 @@ impl InternalOutputPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_sample_grid_configures_native_sampled_output_only_for_matching_interval() {
+        let grid = SampleGrid::uniform(0.0, 2.0, 5).unwrap();
+        let config = RadauConfig {
+            t_bound: 2.0,
+            ..RadauConfig::default()
+        }
+        .with_sample_grid(&grid)
+        .unwrap();
+        assert_eq!(
+            config.output,
+            RadauOutputPolicy::Sampled(vec![0.0, 0.5, 1.0, 1.5, 2.0])
+        );
+
+        let mismatched = SampleGrid::uniform(0.0, 2.0, 3).unwrap();
+        assert!(matches!(
+            RadauConfig::default().with_sample_grid(&mismatched),
+            Err(RadauSampleGridError::IntervalMismatch { .. })
+        ));
+    }
 
     #[test]
     fn telemetry_report_exposes_non_additive_scope_relationships() {

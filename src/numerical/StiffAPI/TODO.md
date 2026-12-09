@@ -1,5 +1,368 @@
 # StiffAPI: Full-Fidelity Stiff IVP Facade
 
+## Cross-Solver Sampled Trajectory Output (implemented, 2026-12-09)
+
+- [x] Use the shared `SampleGrid` contract for uniform count or explicit,
+  strictly ordered sample times. Preserve forward/backward direction and reject
+  extrapolation or invalid grids.
+- [x] Keep `StiffAPI` thin and preserve native solver result ownership; the
+  facade does not synthesize a lossy common solution or reimplement dense
+  interpolation.
+- [x] Preserve method honesty: Radau uses collocation dense output; BDF and
+  native LSODE2 use their accepted-step Nordsieck evaluators; Backward Euler
+  explicitly uses piecewise-linear interpolation over its retained accepted
+  trajectory. Unsupported LSODE2 execution routes reject native sampling.
+- [x] Return only requested samples actually reached on early stop/event, keep
+  exact stop/event state in the existing native result and never pad or
+  extrapolate. Sampling does not cause new RHS/Jacobian evaluations or alter
+  accepted-step trajectories/counters.
+- [x] Cover shared grid validation, native sampling, early termination, event
+  truncation, backward integration, bridge rejection and route-level parity in
+  solver and StiffAPI tests. Native APIs identify interpolation through their
+  documented method-specific sampling entry points rather than a synthetic
+  metadata wrapper.
+- [x] Provide standalone Python bindings and StiffAPI request support, stubs,
+  guides and in-memory sampled result access. Radau StiffAPI requests accept
+  either `sample_count` or `sample_times`; Backward Euler resampling remains an
+  explicit post-solve operation over retained nodes.
+- [x] Keep post-solve interpolation distinct from native dense sampling.
+  BDF/LSODE2 do not retain all step polynomials solely for arbitrary later
+  queries; no hidden dense-history storage was introduced.
+
+> Status note (2026-12-08): the KiThe events/bounds/transactional-segment
+> deliverable is complete for Rust StiffAPI, IVP TaskDocument and Python
+> StiffAPI. Older unchecked design notes below are retained as history; claims
+> that transactional publication or route event support is pending are
+> superseded by the completed checklist above and the accepted contract in
+> `IVP_EVENT_SEGMENT_OPEN_DESIGN.md`.
+
+## IVP Bounds/Events Delivery Review (2026-12-08)
+
+- [x] Make the supported opt-in bounds/events reachable from IVP TaskDocuments.
+  Native preflight remains authoritative: nonstiff bounds/events and LSODE2
+  bridge/probe events are rejected instead of silently ignored.
+- [x] Return bounded event occurrences from the JSON task result and treat an
+  intentional terminal event as successful completion. The serialized state
+  payload has explicit occurrence/scalar caps and omission metadata.
+- [x] Add substantial StiffAPI stop-condition coverage: a sparse multispecies
+  reaction chain with competing surfaces, a native LSODE2 stiff reaction chain
+  with composite nonterminal/terminal surfaces, route rejection, bounds,
+  cancellation ordering and attempt lifecycle.
+- [x] Verify two consecutive event-driven segments on BDF, Radau, Backward
+  Euler and native LSODE2 using the same prepared symbolic route. The second
+  segment starts explicitly from the first localized event `(time, state)` with
+  new numeric parameters, receives a new `solve_id`, and reports only its own
+  event occurrence. This is a fresh numerical restart, not reuse of hidden
+  multistep history beyond an interior terminal root.
+- [x] Review disabled-path cost: bounds/events are absent as `Option`s unless
+  configured; no event evaluator, trajectory scan, state-history copy or event
+  allocation is performed when disabled. Enabled monitors reuse endpoint,
+  interpolation and argument buffers; event states are copied only for actual
+  occurrences. Bounded output/result copies are opt-in. There remains only the
+  predictable optional-policy dispatch in accepted-step loops; no benchmark was
+  added because the review found no per-step heap work on the disabled path.
+- [x] Add `scripts/release_ivp_symbolic_command_bindings.ps1` for the focused
+  Release matrix, ignored Rust stories, Python binding crate and Python contract
+  suite. It supports `-OnlyGroup`, persists per-group technical logs and a
+  summary, and avoids rerunning a stale Cargo command after the Python stage.
+- [x] Verify targeted Debug JSON execution and capability/schema consistency;
+  both pass. Focused Python Release contract tests pass (`396 passed, 2
+  skipped`), and the post-fix command-interpreter Release group passes
+  (`438 passed`).
+- [x] Focused Release matrix after the Windows AOT test-path fixes: 11/12
+  groups passed on the first run; the remaining `Symbolic` group was rerun
+  separately and passed all 1211 tests (0 failed, 0 ignored; 1292.42s test
+  time). Combined, every matrix group passed. The initial Symbolic failures
+  were three generated-crate links rejected by Windows `LNK1104`; the
+  CorrectionNewton and View combustion AOT fixtures now use configurable
+  `RST_AOT_TEST_ROOT`/short drive-root paths. These are test-artifact path
+  fixes, not numerical/AOT runtime changes. Report:
+  `test_reports/ivp_symbolic_command_bindings_release/20261208T204729`.
+- [x] Add an additive multi-route `StiffSegmentSession` that owns the prepared
+  solver, seed point and committed parameter vector. BDF, Radau, Backward Euler
+  and LSODE2 candidate segments can advance with optional cancellation and
+  localized events. Success atomically publishes output, parameters and events;
+  failure retains typed attempt diagnostics without replacing committed state.
+  `retry_committed` starts fresh from the committed endpoint and reapplies the
+  complete committed parameter vector.
+- [x] Adopt published-state transaction semantics only. Exact BDF/LSODE2 native
+  controller and multistep history rollback is not promised. Successful native
+  trajectory buffers move into the session to avoid a duplicate full history;
+  failed prefixes are copied only by the explicit diagnostic report path.
+  Existing mutating APIs remain unchanged.
+- [x] Cover pre-cancel-before-bind, success/failure/retry, solve-id separation,
+  diagnostic-only partial output and event isolation for all four stiff routes.
+  Python exposes the same session and stable array snapshots. See
+  [accepted event/segment contract](IVP_EVENT_SEGMENT_OPEN_DESIGN.md).
+
+## KiThe: IVP Events, Hard Bounds and Transactional Segments (implemented, 2026-12-08)
+
+Hard bounds are an additive advertised capability. Localized events are now
+supported on BDF, Radau, Backward Euler and LSODE2's native-solve route;
+LSODE2 bridge/probe routes reject event setup. Transactional multi-segment
+execution is additive through `StiffSegmentSession`; existing one-shot
+solve/restart/stop-condition APIs are unchanged.
+
+Shared event core and native routes for BDF, Radau, Backward Euler and LSODE2
+now exist. The IVP task parser accepts one event definition and hard bounds on the
+supported stiff routes; its JSON result returns bounded event occurrences and
+classifies an intentional terminal event as successful completion. Nonstiff
+event requests and nonstiff hard bounds fail explicitly during
+preflight rather than being ignored.
+`ivp_events.rs`
+contains validated Expr definitions/options, prepared single-event evaluation,
+bounded occurrence storage, a reusable endpoint monitor and safeguarded
+bracket bisection. BDF scans accepted Nordsieck dense-output segments. Radau's additive symbolic API scans accepted collocation
+segments, reports terminal/nonterminal occurrences, localizes against its
+continuous interpolant and truncates dense/sampled output at terminal roots.
+Backward Euler scans only accepted steps and localizes on its piecewise-linear
+accepted trajectory; native LSODE2 localizes on its accepted Nordsieck
+polynomial and truncates published output at a terminal root. BDF uses its
+accepted Nordsieck dense-output segment and rejects continuation after an
+interior terminal root. All routes use
+the explicitly reported `ExprLambdify` event evaluator, independent of RHS
+frontend/AOT. LSODE2 terminal-event results have status
+`finished_native_terminal_event`: native multistep history remains at the full
+accepted endpoint, so continuation is rejected and a fresh restart is required.
+The prepared Python StiffAPI forwards events to BDF, Radau, BE and native LSODE2;
+the direct LSODE2 wrapper and direct symbolic Radau/BE wrappers are also covered.
+Callback-only Radau remains unsupported. LSODE2 bridge/probe capability
+rejection is typed. The common transactional segment publication and route
+matrix are complete. The LSODE2 interpolation/capability audit is complete: native mode is
+supported and bridge/probe modes reject events before integration.
+StiffAPI has an opt-in
+`try_solve_with_events_report` wrapper that associates the bounded event
+occurrence copy with the nested attempt's `solve_id`, without changing the
+existing report struct or ordinary solve path.
+
+Route-local progress: Radau, BDF, Backward Euler and LSODE2 now expose opt-in
+hard state bounds. `StiffSolverRequest::prepare_with_state_bounds` applies the
+same bound value before the first numerical solve on all four routes, including
+Radau's value-only solve path. The default `prepare` remains unchanged. This
+facade remains unchanged; event localization and transactional publication are
+covered independently below.
+
+Radau pilot (also recorded in the local Radau TODO): use only the accepted
+collocation segment, including with final-state-only output; truncate dense
+output at the event and start the next segment with a fresh session. Audit
+stage, initialization and FD callbacks for hard guards, test rejected trials
+and preserve the previous accepted result on failure/cancellation.
+
+Transaction audit finding: the existing `try_solve_with_parameter_values*`
+methods remain rebind-then-solve operations, not transactional segment calls.
+Radau's facade stages its `y0`/parameter vectors and publishes them only after
+success; its native solve uses a per-call session and only publishes a solution
+on success. BDF, Backward Euler and LSODE2 update persistent parameter slots
+before numerical integration, so their current convenience methods must not be
+advertised as rollback-safe. Preserve those existing semantics; the new
+transactional segment entry point must be additive and isolate candidate
+bindings/output first. Radau is the clearest implementation pilot, while the
+other routes require explicit isolation of mutable callback parameter slots
+and result publication before they can claim atomicity.
+
+Radau event-aware interval calls are now a transactional native pilot, including
+hard bounds and cancellation: candidate interval configuration is restored on
+validation, numerical failure or cancellation, and StiffAPI cached state and
+parameters publish only after success. Native tests cover successful terminal
+event completion, bad event parameter shape and pre-cancel rollback; the StiffAPI
+interval-rebind regression verifies both interval and binding retention. This
+historical Radau pilot was superseded by `StiffSegmentSession`, which provides
+the common transactional contract for BDF, Radau, Backward Euler and LSODE2.
+The opt-in
+`try_solve_with_parameter_values_in_interval_and_events_report` now associates
+the segment's copied occurrences with that attempt's `solve_id`; a failed retry
+gets a new ID and does not expose prior event occurrences.
+The report path also clears event occurrences before validation, so an invalid
+candidate interval cannot accidentally attach the preceding successful
+attempt's event to the new `solve_id`. This reset is limited to the explicit
+report call and does not add work to ordinary solves.
+
+Python now exposes the ordinary opt-in attempt report as a dictionary with
+completion, solve ID, cancellation disposition, event occurrences, typed
+failure metadata, optional telemetry, and diagnostic-only partial trajectory.
+The Python TaskDocument result also exposes typed event occurrences. The
+interval-and-events report remains a separate opt-in API; Python's
+`StiffSegmentSession` now provides the typed transactional multi-route contract
+without flattening failures into a success-only tuple or strings.
+
+1. [x] **Fix the reporting prerequisite.** In `try_solve_with_report(Some(token))`
+   ordinary route errors are now returned as `StiffAttemptError::Solve`; only
+   native cancellation variants become `Cancelled`. The disposition accessor
+   independently verifies a native cancellation variant. The active,
+   unrequested-token + `BdfSolveError::InvalidMaxSteps` regression passes;
+   the full StiffAPI unit group passes (78 tests), including before-start,
+   in-flight and completed-before-request cancellation cases.
+2. [x] **Specify the additive segment contract.** The accepted additive contract
+   is implemented by `StiffSegmentSession` and documented in
+   `IVP_EVENT_SEGMENT_OPEN_DESIGN.md`. One session owns the prepared solver,
+   committed point and full parameter vector; events are configured on the
+   session and candidate segments are opt-in. The transaction boundary is
+   published state, not opaque native history rollback.
+   Historical design detail: one request borrows or owns
+   `t0, tf, y0, full parameter vector, event definitions, optional hard bounds,
+   token`. An event definition is a stable nonempty ID, one scalar `Expr` over
+   the model's declared independent variable/state/parameter names, direction
+   (`Rising`, `Falling`, `Either` along integration order), and terminal flag.
+   Event expressions are prepared once, separately from changing numeric
+   parameter values; initial implementation must report their effective
+   evaluator backend rather than silently claiming the solver's AOT backend.
+   Segment controls include positive finite time tolerance, a nonzero
+   localization-iteration cap and a nonzero occurrence cap.
+   Validate dimensions, finiteness, interval/direction, unique IDs, limits,
+   tolerances, bound ordering and route capabilities without mutating the model.
+   Define precedence (proposed: invalid request first, then pre-cancel); assign
+   a fresh attempt ID even on rejection, without calling numerical callbacks.
+   Reuse attempt reporting; prefer an additive entry point/metadata over
+   breaking exhaustive matches on existing public outcome enums.
+3. [x] **Transaction prototype before porting.** Candidate numeric
+   bindings, working history, telemetry and output from the last published
+   segment; share immutable prepared graph/AOT artifacts, not mutable parameter
+   slots. Audit eager callbacks during restart/preparation and lazy first solve.
+   Publish bindings + solution together only on interval completion or terminal
+   event. On validation, pre-cancel, observed cancel, domain or numerical failure,
+   retain previous publication unchanged; attach only this attempt's diagnostic
+   prefix. Never implement rollback by re-solving or cloning a large trajectory
+   each step. Measure peak memory including previous + pending output. If a
+   route cannot isolate mutable state, reject it until it can.
+   - [x pilot] Radau's native event-aware interval methods restore only the
+   small prior config on failure/cancel; StiffAPI retains the prior cached
+   state/parameters unless a candidate solve succeeds. No trajectory/history
+   is cloned for rollback. Native Radau and facade regressions cover this.
+   - [x] Common segment request/report and transactional publication are
+   implemented for BDF, Radau, Backward Euler and LSODE2. All-route failure,
+   retry, event isolation and cancellation regressions pass in Debug.
+4. [x] **Event evaluator and localization.** Prepare stable event IDs and
+   fallible scalar functions of `(t, y, parameters)`; bind numeric values
+   without rebuilding RHS/Jacobian. Distinguish changing an event expression
+   (prepare its evaluator) from enabling an already prepared event. Validate
+   rising/falling/either, terminal flag, positive finite time tolerance and
+   finite iteration/occurrence budgets. On accepted step endpoints bracket
+   continuous sign changes; use a safeguarded root finder on that step's
+   verified state interpolant. Tolerance describes time on the numerical
+   trajectory, not arbitrary accuracy of the exact ODE state. Never promise
+   detection of tangencies or multiple unbracketed roots inside a step.
+   Radau now provides a reference implementation through
+   `RadauSolver::prepare_events` and `try_solve_with_prepared_events*`: it
+   evaluates only accepted collocation output and exposes the effective
+   `ExprLambdify` event backend. Backward Euler now has a direct symbolic pilot
+   using accepted-step linear interpolation. BDF has an allocation-free
+   SciPy-compatible Nordsieck evaluator. BDF now publishes events localized on
+   accepted segments; a terminal root is non-continuable because native history
+   remains at the accepted-step endpoint. The dense evaluator has scalar retry/order-change and
+   two-component analytic tests at multiple interior points per accepted
+   step. LSODE2 native Nordsieck localization and bridge/probe rejection are
+   implemented and regression-tested.
+5. [ ] **Event ordering and publication rules.** Specify direction for backward
+   integration, roots at t0/tf, coincident IDs, earliest root in integration
+   order, and deterministic ties with cancellation at a safe checkpoint.
+   - [x pilot] Crossings are ordered in integration order; for an earliest
+   terminal hit, all candidates within `time_tolerance` of that root are
+   reported as simultaneous, including candidates declared after the terminal
+   event. Stable sorting preserves declaration order for equal localized times.
+   Radau and Backward Euler publish the state of the earliest terminal hit,
+   not the last terminal in the simultaneous group. Shared-monitor and both
+   solver regressions cover this ordering; the 26-test event filter, 19 Radau
+   API tests, 65 BE tests and 71 StiffAPI tests passed in Debug.
+   The shared accepted-segment scanner now copies event IDs and event states
+   only after a crossing is localized; steps with no crossings do not allocate
+   per-event ID strings. The event evaluator/monitor remains absent from routes
+   without an explicitly configured event set.
+   - [x] Define endpoint/re-arming semantics: a root reached at an accepted
+   segment endpoint is reported once; departure from that zero on the next
+   accepted step does not retrigger it; a later directed recrossing is eligible
+   again. An exact zero at the integration start is not itself a crossing and
+   is not reported. The shared monitor regression exercises all four cases.
+   - [x] Define cancellation precedence at the post-accepted-step checkpoint:
+   cancellation wins when observed before event scanning; report the accepted
+   endpoint as diagnostic state and do not publish an event from that step.
+   Radau, Backward Euler and BDF poll here. A deterministic shared StiffAPI
+   regression covers all three routes with a terminal root inside the
+   just-accepted step; native LSODE2 retains its own accepted-step cancellation
+   boundary.
+   Stop at
+   the localized state, trim samples/dense output past it. Nonterminal hits do
+   not restart the integrator. Define a typed result when the occurrence budget
+   is exhausted; never silently lose a terminal event.
+6. [x] **Separate capability: hard bounds.** Optional component lower/upper
+   limits are supported in BDF, Radau, Backward Euler and LSODE2. Initial
+   states are preflight-validated; native callbacks, predictor/Newton/stage and
+   perturbed FD states are guarded by the selected route. Bounds reject rather
+   than clip/project, and failures stay typed. The additive
+   `prepare_with_state_bounds` API and Python `prepare(lower_bounds,
+   upper_bounds)` are covered by all-route facade tests. Exhaustive invalid-
+   callback-count, restart transaction and performance acceptance remain in
+   item 9. All-`None` vectors normalize to disabled bounds. A cross-route
+   Detailed regression verifies identical final values and RHS/Jacobian
+   callback counts against the no-bounds path for BDF, BE, Radau and LSODE2;
+   this confirms the no-extra-check path does not add callback work. Recovery
+   by changing steps or FD stencils is not part of this work.
+7. [ ] **Report and cost contract.** Distinguish interval completion, terminal
+   event, invalid request, pre-start/in-flight cancellation and native failure.
+   Record event ID, time and state under the same solve_id; an accepted terminal
+   segment is a solution, a failure prefix is not. Nonfinite g, evaluator
+   failure, localization failure and unsupported capability are typed, never
+   inferred from text. Requested event results are functional output even
+   with telemetry Off. Keep optional Detailed tracing bounded with dropped
+   counts, independent of text logging and occurrence limits. With events/
+   bounds disabled: no extra callback evaluations, history or per-step copies.
+   - [x] A separate opt-in `try_solve_with_events_report` now nests the existing
+   attempt report and copies the bounded event occurrence list, associating
+   both with the same `solve_id` without changing the existing report struct.
+   StiffAPI tests cover Radau/BE reports and LSODE2 typed event failure while
+   preserving occurrences from earlier accepted steps. Broader all-route
+   partial-event and cancellation lifecycle coverage remains.
+   - [x] Add an event-aware interval-rebind report; its occurrence copy and
+   nested attempt report share the same fresh `solve_id`.
+8. [ ] **Common acceptance suite on supported routes and typed rejects elsewhere.** Force a step spanning
+   the rising terminal root of y'=1, y(0)=0 at y=0.4; check time/state,
+   terminal reason, ID and truncated output. Also test a curved solution
+   against an analytic reference, falling/either, endpoint/repeated zeros,
+   simultaneous and nonterminal events, invalid/nonfinite/failed evaluators,
+   exhausted localization budget, supported reverse routes and explicit rejects.
+   Run y'=(p1,p2) from (0,0) with (1,2), stop at (0.4,0.8), restart there
+   with (0,2) to (0.4,2) at tf=1, with no immediate retrigger and distinct
+   solve_ids. Verify preparation/cache counters or artifact identity prove
+   reuse for Lambdify and applicable AOT routes. BDF, Radau, Backward Euler and
+   native LSODE2 now have route-specific event localization; nonstiff and
+   LSODE2 bridge/probe requests remain typed rejects.
+9. [ ] **Adversarial lifecycle gates.** Instrument RHS and Jacobian separately
+   to prove zero out-of-bounds invocations (including FD), or typed capability
+   rejection before either runs. After success, test invalid bindings, a
+   pre-cancelled rebind, deterministic cancellation after accepted work, and
+   native/event failure with changed bindings. Verify retained result AND
+   bindings, correct diagnostic ID/prefix, then solve again using original
+   bindings. Compare disabled-path numerical results/work counts, run native
+   Debug regressions, Release matrix and overhead comparison before rollout.
+10. [ ] **Delivery.** Publish a route/linear-layout/frontend/callback-source
+    capability table distinguishing localized events, hard bounds and atomic
+    rebind (including LSODE2 execution modes). Add RU/EN native and Python
+    guides + runnable event -> rebind -> fresh segment examples, direct and
+    facade binding tests. This is time segmentation, not parameter continuation.
+
+### Current implementation audit
+
+- [x] IVP task parser and JSON schema/runtime accept hard state bounds and a
+  single localized event on BDF, Radau, Backward Euler and native LSODE2; unsupported
+  routes reject the request with typed errors. Legacy parameter-loop APIs
+  retain their route-specific restrictions; `StiffSegmentSession` explicitly
+  supports replacement parameter vectors between bounded/event-monitored
+  segments.
+- [x] Task result envelopes preserve bounded event IDs, times, terminal flags
+  and event states. At most 64 occurrences and 4096 state scalars are inlined;
+  omitted payload is indicated explicitly. A terminal event is a successful
+  task stop (`solver_status=stopped_by_event`), not numerical nonconvergence.
+- [x] Off-path audit: absent event monitor returns before event scanning or
+  event-state copies; absent bounds use `Option` branches without bound-vector
+  clones in solver loops; cancellation performs only the existing optional
+  token check at safe points. Event-only storage is allocated during explicit
+  event setup, not on ordinary solves. BE's bounds copy is setup-time for the
+  finite-difference closure, not per step.
+- [x] The common transactional segment contract is accepted and implemented;
+  no architectural decision remains open. BDF terminal-root behavior and the
+  Python opt-in session API are covered. Existing solve semantics remain
+  unchanged, and successful native output buffers move into committed storage
+  rather than being cloned for rollback.
+
 ## Solve-Attempt Observability
 
 - [x] Add an attempt-scoped `solve_id` and opt-in diagnostic reports for

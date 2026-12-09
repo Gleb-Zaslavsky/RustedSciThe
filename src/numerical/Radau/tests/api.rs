@@ -3,8 +3,12 @@
 
 use super::super::api::{
     RadauConfig, RadauErrorKind, RadauFrontend, RadauJacobianSource, RadauMatrixLayout,
-    RadauOutputPolicy, RadauProblem, RadauSolver, RadauTelemetryMode,
+    RadauNativeSolver, RadauOutputPolicy, RadauProblem, RadauSolver, RadauTelemetryMode,
+    RadauTerminationReason,
 };
+use crate::numerical::CancellationToken;
+use crate::numerical::ivp_constraints::IvpStateBounds;
+use crate::numerical::ivp_events::{IvpEventDefinition, IvpEventDirection, IvpEventOptions};
 use crate::numerical::ivp_workloads::{WorkloadKind, build_workload};
 use crate::symbolic::symbolic_engine::Expr;
 
@@ -79,6 +83,305 @@ fn public_solver_exposes_frontend_continuation_output_and_telemetry() {
             .unwrap();
         assert!((continued.y[0] - (-2.0f64).exp()).abs() < 3.0e-4);
     }
+}
+
+#[test]
+fn symbolic_terminal_event_stops_at_localized_state_and_truncates_output() {
+    let problem = RadauProblem::new(vec![Expr::parse_expression("1")], vec!["y".to_owned()], "t");
+    let mut solver = RadauSolver::prepare(
+        problem,
+        RadauConfig {
+            t_bound: 1.0,
+            first_step: Some(1.0),
+            max_step: 1.0,
+            output: RadauOutputPolicy::Dense,
+            ..RadauConfig::default()
+        },
+    )
+    .unwrap();
+    let mut events = solver
+        .prepare_events(
+            vec![
+                IvpEventDefinition::new(
+                    "slightly_later",
+                    Expr::parse_expression("y - 0.40000000005"),
+                    IvpEventDirection::Rising,
+                    true,
+                ),
+                IvpEventDefinition::new(
+                    "earliest",
+                    Expr::parse_expression("2*y - 0.8"),
+                    IvpEventDirection::Rising,
+                    true,
+                ),
+            ],
+            IvpEventOptions::try_new(1e-10, 64, 8).unwrap(),
+        )
+        .unwrap();
+
+    let solution = solver
+        .try_solve_with_prepared_events(&[0.0], &[], &mut events)
+        .unwrap();
+    assert_eq!(
+        solution.termination_reason(),
+        RadauTerminationReason::TerminalEvent
+    );
+    assert_eq!(solution.event_occurrences().len(), 2);
+    assert_eq!(solution.event_occurrences()[0].id, "earliest");
+    assert_eq!(solution.event_occurrences()[1].id, "slightly_later");
+    assert!((solution.t - 0.4).abs() <= 1e-10);
+    assert!((solution.y[0] - 0.4).abs() <= 1e-10);
+    let (times, _) = solution.output_trajectory().unwrap();
+    assert!((times[times.len() - 1] - solution.t).abs() <= 1e-14);
+    assert!(solution.sample(0.8).is_err());
+}
+
+#[test]
+fn prepared_event_expression_reuses_numeric_parameter_bindings() {
+    let problem = RadauProblem::new(vec![Expr::parse_expression("1")], vec!["y".to_owned()], "t")
+        .with_parameter_names(vec!["threshold".to_owned()]);
+    let mut solver = RadauSolver::prepare(
+        problem,
+        RadauConfig {
+            t_bound: 1.0,
+            first_step: Some(1.0),
+            max_step: 1.0,
+            ..RadauConfig::default()
+        },
+    )
+    .unwrap();
+    let mut events = solver
+        .prepare_events(
+            vec![IvpEventDefinition::new(
+                "threshold",
+                Expr::parse_expression("y - threshold"),
+                IvpEventDirection::Rising,
+                true,
+            )],
+            IvpEventOptions::try_new(1e-10, 64, 4).unwrap(),
+        )
+        .unwrap();
+
+    for threshold in [0.3, 0.6] {
+        let solution = solver
+            .try_solve_with_prepared_events(&[0.0], &[threshold], &mut events)
+            .unwrap();
+        assert!((solution.t - threshold).abs() <= 1e-10);
+        assert_eq!(solution.event_occurrences().len(), 1);
+        assert_eq!(solution.event_occurrences()[0].id, "threshold");
+    }
+}
+
+#[test]
+fn event_interval_segment_commits_configuration_only_after_success() {
+    let problem = RadauProblem::new(vec![Expr::parse_expression("1")], vec!["y".into()], "t");
+    let mut solver = RadauSolver::prepare(problem, RadauConfig::default()).unwrap();
+    let mut events = solver
+        .prepare_events(
+            vec![IvpEventDefinition::new(
+                "threshold",
+                Expr::parse_expression("y-0.4"),
+                IvpEventDirection::Rising,
+                true,
+            )],
+            IvpEventOptions::try_new(1e-10, 64, 4).unwrap(),
+        )
+        .unwrap();
+
+    let solution = solver
+        .try_solve_with_prepared_events_in_interval(0.1, &[0.0], 0.9, &[], &mut events)
+        .unwrap();
+    assert!((solution.t - 0.5).abs() <= 1e-10);
+    assert_eq!(solver.config().t0, 0.1);
+    assert_eq!(solver.config().t_bound, 0.9);
+
+    let error = solver
+        .try_solve_with_prepared_events_in_interval(2.0, &[0.0], 3.0, &[1.0], &mut events)
+        .expect_err("invalid event parameter shape must reject the candidate segment");
+    assert_eq!(error.kind(), RadauErrorKind::Shape);
+    assert_eq!(solver.config().t0, 0.1);
+    assert_eq!(solver.config().t_bound, 0.9);
+}
+
+#[test]
+fn cancelled_event_interval_segment_restores_interval_and_keeps_attempt_events_empty() {
+    let problem = RadauProblem::new(vec![Expr::parse_expression("1")], vec!["y".into()], "t");
+    let mut solver = RadauSolver::prepare(problem, RadauConfig::default()).unwrap();
+    let mut events = solver
+        .prepare_events(
+            vec![IvpEventDefinition::new(
+                "threshold",
+                Expr::parse_expression("y-0.4"),
+                IvpEventDirection::Rising,
+                true,
+            )],
+            IvpEventOptions::try_new(1e-10, 64, 4).unwrap(),
+        )
+        .unwrap();
+    let bounds = IvpStateBounds::try_new(vec![None], vec![None]).unwrap();
+    let token = CancellationToken::new();
+    token.cancel();
+
+    let error = solver
+        .try_solve_with_prepared_events_and_state_bounds_and_cancellation_in_interval(
+            2.0,
+            &[0.0],
+            3.0,
+            &[],
+            &mut events,
+            &bounds,
+            &token,
+        )
+        .expect_err("pre-cancelled event segment must not publish");
+    assert!(matches!(
+        error,
+        super::super::api::RadauCancellationError::Cancelled { .. }
+    ));
+    assert_eq!(solver.config().t0, 0.0);
+    assert_eq!(solver.config().t_bound, 1.0);
+    assert!(events.occurrences().is_empty());
+}
+
+#[test]
+fn empty_event_monitor_preserves_radau_trajectory_and_solver_counts() {
+    let config = RadauConfig {
+        t_bound: 0.5,
+        first_step: Some(0.1),
+        max_step: 0.1,
+        telemetry: RadauTelemetryMode::Counters,
+        ..RadauConfig::default()
+    };
+    let build_solver = || {
+        RadauSolver::prepare(
+            RadauProblem::new(
+                vec![Expr::parse_expression("-y")],
+                vec!["y".to_owned()],
+                "t",
+            ),
+            config.clone(),
+        )
+        .unwrap()
+    };
+    let mut baseline_solver = build_solver();
+    let baseline = baseline_solver.solve(&[1.0]).unwrap();
+
+    let mut monitored_solver = build_solver();
+    let mut events = monitored_solver
+        .prepare_events(Vec::new(), IvpEventOptions::try_new(1e-8, 32, 4).unwrap())
+        .unwrap();
+    let monitored = monitored_solver
+        .try_solve_with_prepared_events(&[1.0], &[], &mut events)
+        .unwrap();
+
+    assert_eq!(baseline.y, monitored.y);
+    assert_eq!(baseline.accepted_steps, monitored.accepted_steps);
+    assert_eq!(
+        baseline.telemetry().counters,
+        monitored.telemetry().counters
+    );
+    assert!(monitored.event_occurrences().is_empty());
+    assert_eq!(
+        monitored.termination_reason(),
+        RadauTerminationReason::IntervalCompleted
+    );
+}
+
+#[test]
+fn symbolic_finite_difference_bound_rejects_probe_before_evaluator() {
+    let problem = RadauProblem::new(vec![Expr::parse_expression("0")], vec!["y".to_owned()], "t");
+    let mut solver = RadauSolver::prepare(
+        problem,
+        RadauConfig {
+            t_bound: 0.1,
+            first_step: Some(0.01),
+            max_step: 0.01,
+            jacobian_source: RadauJacobianSource::FiniteDifference,
+            ..RadauConfig::default()
+        },
+    )
+    .unwrap();
+    let bounds = IvpStateBounds::try_new(vec![None], vec![Some(1.0)]).unwrap();
+
+    let error = solver
+        .try_solve_with_state_bounds(&[1.0], &bounds)
+        .expect_err("finite-difference probe must obey the same hard bound");
+    assert_eq!(error.kind(), RadauErrorKind::StateBounds);
+    let violation = error.state_bound_violation().unwrap();
+    assert_eq!(violation.component(), 0);
+    assert!(violation.value() > 1.0);
+    assert_eq!(violation.upper(), Some(1.0));
+}
+
+#[test]
+fn public_solver_restart_validation_preserves_previous_interval() {
+    let mut symbolic = RadauSolver::prepare(
+        RadauProblem::new(
+            vec![Expr::parse_expression("-y")],
+            vec!["y".to_owned()],
+            "t",
+        ),
+        RadauConfig::default(),
+    )
+    .unwrap();
+    let original = symbolic.config();
+    assert!(symbolic.restart(2.0, 2.0).is_err());
+    assert_eq!(symbolic.config().t0, original.t0);
+    assert_eq!(symbolic.config().t_bound, original.t_bound);
+
+    let mut native = RadauNativeSolver::prepare(
+        RadauConfig::default(),
+        |_t, y: &nalgebra::DVector<f64>| nalgebra::DVector::from_vec(vec![-y[0]]),
+        Option::<fn(f64, &nalgebra::DVector<f64>) -> nalgebra::DMatrix<f64>>::None,
+    )
+    .unwrap();
+    let original = native.config();
+    assert!(native.restart(2.0, 2.0).is_err());
+    assert_eq!(native.config().t0, original.t0);
+    assert_eq!(native.config().t_bound, original.t_bound);
+}
+
+#[test]
+fn interval_solve_validation_failure_preserves_previous_interval() {
+    let problem = RadauProblem::new(
+        vec![Expr::parse_expression("-a*y")],
+        vec!["y".to_owned()],
+        "t",
+    )
+    .with_parameter_names(vec!["a".to_owned()]);
+    let mut solver = RadauSolver::prepare(problem, RadauConfig::default()).unwrap();
+    let original = solver.config();
+
+    let error = solver
+        .try_solve_with_parameter_values_in_interval(2.0, &[1.0], 3.0, &[])
+        .expect_err("invalid parameter binding must reject the candidate segment");
+
+    assert_eq!(error.kind(), RadauErrorKind::Shape);
+    assert_eq!(solver.config().t0, original.t0);
+    assert_eq!(solver.config().t_bound, original.t_bound);
+}
+
+#[test]
+fn cancelled_interval_solve_preserves_previous_interval_and_reports_cancelled_attempt() {
+    let problem = RadauProblem::new(
+        vec![Expr::parse_expression("-y")],
+        vec!["y".to_owned()],
+        "t",
+    );
+    let mut solver = RadauSolver::prepare(problem, RadauConfig::default()).unwrap();
+    let original = solver.config();
+    let token = CancellationToken::new();
+    token.cancel();
+
+    let error = solver
+        .try_solve_with_cancellation_in_interval(2.0, &[1.0], 3.0, &[], &token)
+        .expect_err("pre-cancelled candidate segment must not publish");
+
+    assert!(matches!(
+        error,
+        super::super::api::RadauCancellationError::Cancelled { .. }
+    ));
+    assert_eq!(solver.config().t0, original.t0);
+    assert_eq!(solver.config().t_bound, original.t_bound);
 }
 
 #[test]

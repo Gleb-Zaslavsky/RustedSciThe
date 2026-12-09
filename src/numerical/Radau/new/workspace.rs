@@ -424,6 +424,27 @@ impl RadauWorkspace {
         )?))
     }
 
+    /// Evaluate the last accepted polynomial directly into caller-owned
+    /// scratch. Event localization can reuse this path without cloning the
+    /// segment's state and coefficient vectors at every root iteration.
+    pub(crate) fn evaluate_dense_output_into(
+        &self,
+        t: f64,
+        output: &mut [f64],
+    ) -> Result<(), RadauError> {
+        if !self.dense_output_valid {
+            return Err(RadauError::InvalidDenseOutput);
+        }
+        super::dense_output::RadauDenseOutputSegment::evaluate_coefficients_into(
+            self.dense_output_t_old,
+            self.dense_output_h,
+            &self.dense_output_y_old,
+            &self.dense_output_q,
+            t,
+            output,
+        )
+    }
+
     /// Discard a rejected candidate without touching the previous predictor.
     pub(crate) fn discard_dense_output(&mut self) {
         self.pending_dense_output_valid = false;
@@ -470,6 +491,32 @@ impl RadauWorkspace {
         match &mut self.linear {
             RadauLinearWorkspace::Dense(linear) => Ok(linear),
             _ => Err(RadauUnsupportedRoute::DenseWorkspaceRequired.into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod dense_output_tests {
+    use super::RadauWorkspace;
+
+    #[test]
+    fn borrowed_dense_output_matches_owned_segment_interpolation() {
+        let mut workspace = RadauWorkspace::default();
+        workspace.dense_output_t_old = 1.0;
+        workspace.dense_output_h = 0.5;
+        workspace.dense_output_y_old = vec![2.0, -1.0];
+        workspace.dense_output_q = vec![1.0, 3.0, -2.0, 4.0, 0.5, -0.25];
+        workspace.dense_output_valid = true;
+
+        let owned = workspace.dense_output_segment().unwrap().unwrap();
+        for time in [1.0, 1.125, 1.25, 1.5] {
+            let mut borrowed_values = [0.0; 2];
+            let mut owned_values = [0.0; 2];
+            workspace
+                .evaluate_dense_output_into(time, &mut borrowed_values)
+                .unwrap();
+            owned.evaluate_into(time, &mut owned_values).unwrap();
+            assert_eq!(borrowed_values, owned_values);
         }
     }
 }

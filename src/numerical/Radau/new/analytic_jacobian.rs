@@ -10,20 +10,39 @@ use nalgebra::DVector;
 use super::callbacks::DenseJacobianCallback;
 use super::error::{RadauError, RadauStage};
 use super::native_callbacks::NativeJacobianFn;
+use crate::numerical::ivp_constraints::IvpStateBounds;
 
 /// Adapter for one user-supplied analytic dense Jacobian closure.
 pub(crate) struct AnalyticJacobianCallback {
     callback: NativeJacobianFn,
+    bounds: Option<IvpStateBounds>,
 }
 
 impl AnalyticJacobianCallback {
     pub(crate) fn new(callback: NativeJacobianFn) -> Self {
-        Self { callback }
+        Self {
+            callback,
+            bounds: None,
+        }
+    }
+
+    pub(crate) fn with_bounds(callback: NativeJacobianFn, bounds: &IvpStateBounds) -> Self {
+        Self {
+            callback,
+            bounds: Some(bounds.clone()),
+        }
     }
 }
 
 impl DenseJacobianCallback for AnalyticJacobianCallback {
     fn eval_into(&mut self, t: f64, y: &[f64], out: &mut [f64]) -> Result<(), RadauError> {
+        if let Some(violation) = self
+            .bounds
+            .as_ref()
+            .and_then(|bounds| bounds.violation(t, y))
+        {
+            return Err(RadauError::StateBoundViolation(violation));
+        }
         let value = (self.callback)(t, &DVector::from_column_slice(y));
         let expected = y
             .len()

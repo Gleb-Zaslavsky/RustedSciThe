@@ -1,5 +1,87 @@
 # LSODE2 Symbolic Runtime TODO
 
+## Uniform/Explicit Output Sampling (implemented, 2026-12-09)
+
+- [x] Expose opt-in sampled output on standalone LSODE2's supported native
+  accepted-step route, accepting a uniform output count or explicit times.
+  Use the existing post-correction Adams/BDF Nordsieck evaluator; do not
+  constrain internal steps or change method switching and work counters.
+- [x] Audit route coverage before exposing the API: bridge/probe execution and
+  any route without a valid accepted-step dense evaluator must return a typed
+  unsupported/configuration error, not silently fall back to another method.
+- [x] Reuse a caller-owned interpolation state buffer and emit samples as accepted
+  intervals are consumed into a contiguous row-major value buffer; do not retain
+  all Nordsieck history solely for this feature. Respect forward/backward time
+  and method handoff invalidation.
+- [x] For terminal events or early completion, publish only requested points
+  reached by the solve and keep the exact stopping state in the existing event
+  or termination result. Never extrapolate or pad to the requested count.
+- [x] Test Adams and BDF native paths and event truncation,
+  endpoint/interior samples, invalid grids, backward integration, unsupported
+  bridge routes, and parity of trajectory, final state and callback counters.
+- [x] Treat arbitrary post-solve resampling as a distinct future feature that
+  requires explicit dense-history retention and memory-cost analysis.
+
+## IVP Events and Transactional Segments (implemented, 2026-12-08)
+
+Follow the [shared contract and acceptance fixtures](../StiffAPI/TODO.md#kithe-ivp-events-hard-bounds-and-transactional-segments-implemented-2026-12-08).
+- [x] Inventory native faithful, automatic Adams/BDF switching, bridge and
+  probe-before-bridge independently. Events are enabled only on the accepted
+  native integration route; bridge/probe routes reject configuration before
+  numerical execution, and previews are not published as accepted output.
+- [x] Wire accepted-step Nordsieck interpolation into native event scanning.
+  Scan accepted steps only, stop at the first terminal root, and replace the
+  published endpoint with the localized root. The accepted native history
+  remains at its full step endpoint, so this result is terminal, not a valid
+  continuation checkpoint. Bridge/probe event setup remains typed unsupported.
+- [x audit correction] The native attempt report retains the consumed step in
+  `predicted.h_trial`; the production corrector path chooses the direct Adams
+  or BDF DSTODA update and rescales its Nordsieck columns from the consumed
+  step to `h_next`. The earlier claim that this production path discarded the
+  accepted interval scale was too broad. `HistoryRebuild` is a distinct
+  fallback/test path and is not sufficient evidence for variable-step dense
+  output because its raw y-history has no per-node time spacing.
+- [x] Validate a caller-buffer accepted-step interpolant from the production
+  post-correction Nordsieck state for Adams and BDF. Regression coverage checks
+  interior points and both endpoints against an analytic solution, accepted
+  retries, order changes, invalid times/buffers, and invalidation on method
+  handoff. No allocation is needed during evaluation. End-to-end event tests
+  use this production interpolant, never `HistoryRebuild` or linear output.
+- [x] Resolve terminal-root lifecycle conservatively: expose a dedicated
+  `finished_native_terminal_event` status, truncate the published trajectory,
+  and reject continuation from the retained full-step history. A new solve must
+  start from a caller-provided fresh state; no hidden history reconstruction.
+- [x] Cover typed event-evaluation failure and preservation of occurrences
+  from earlier accepted steps in the StiffAPI attempt report.
+- [x] Cover event localization after a native BDF-like to Adams-like method
+  handoff, with the localized terminal root occurring after the switch.
+- [x] Add targeted regression for automatic Adams/BDF controller switching
+  before a terminal root on the stiff-relaxation fixture. It asserts actual BDF
+  execution before the localized event, terminal status and localized state;
+  Debug test `lsode2_automatic_controller_switches_before_terminal_event_root`
+  passes.
+- [x] Add transactional publication through the owning StiffAPI session. It
+  keeps committed parameter values and trajectory separate from private native
+  and bridge mutable slots, reapplies the full committed vector on retry and
+  starts fresh at the committed endpoint. Exact controller/history rollback is
+  not promised. Candidate failures retain attempt-scoped errors, telemetry and
+  diagnostic-only partial output; existing LSODE2 mutation APIs are unchanged.
+- [x] Add pre-prepare hard bounds for LSODE2 native and BDF-bridge routes. Since
+  the callback ABI returns numeric values, violations use a typed per-attempt
+  latch checked immediately after engine/callback execution; the bridge also
+  preserves BDF's typed bounds errors. Bounds reject rather than clip states.
+  Rust and Python direct APIs, error mapping, and route tests are covered.
+- [x] Thread shared bounds through `StiffSolverRequest::prepare_with_state_bounds`
+  and PreparedStiffSolver dispatch for the first solve, cancellation and fresh
+  state/parameter restarts. Rust StiffAPI tests cover all four routes; the
+  Python facade accepts optional `lower_bounds`/`upper_bounds` at prepare.
+- [x] Verify transactional restart/segment behavior for all four StiffAPI
+  routes, including successful event segment -> pre-cancelled rebind -> native
+  RHS-domain failure -> successful parameter update/retry. Each attempt has a
+  distinct solve ID; committed output, binding and event list survive failures.
+  Debug coverage exercises the prepared symbolic Lambdify route. AOT artifact
+  reuse remains governed by the existing solver-specific preparation tests.
+
 ## StiffAPI Attempt Diagnostics
 
 - [x] Correlate opt-in StiffAPI attempt reports with a unique `solve_id`; failed retries expose
@@ -7,8 +89,12 @@
 - [x] Bound new StiffAPI report collection to explicit report calls and native
   failure/cancellation; ordinary solve path does not copy accepted history.
   Native LSODE2's own retained output/history policy remains solver-owned.
-- [ ] Confirm that LSODE2 native retained-output history is bounded or expose
-  a bounded diagnostic view; StiffAPI only clones it in explicit reports.
+- [x] Confirm native output retention semantics: successful Full-output solves
+  retain the complete requested trajectory, and cancellation snapshots retain
+  accepted points for the diagnostic report. This is solver result/history,
+  not optional Detailed telemetry. Do not silently cap it in this task; an
+  opt-in bounded/sampled/streamed output policy remains a separate design debt
+  tracked under “Design bounded trajectory retention for long integrations”.
 - [x] Add an opt-in StiffAPI per-call telemetry delta for core native solve,
   step, callback and linear-solve metrics while retaining LSODE2's cumulative
   snapshot and explicitly labelling preparation-inclusive scope.

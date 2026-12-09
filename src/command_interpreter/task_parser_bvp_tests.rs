@@ -7,6 +7,14 @@ use tempfile::tempdir;
 const CORRECTION_NEWTON_TASK: &str = include_str!("../../examples/tasks/bvp_correction_newton.txt");
 
 #[test]
+fn bvp_task_error_keeps_large_diagnostic_payloads_off_inline_result_storage() {
+    assert!(
+        std::mem::size_of::<BvpTaskError>() <= 2048,
+        "large snapshots/reports in typed BVP errors should be boxed to keep nested parser Results small"
+    );
+}
+
+#[test]
 fn correction_newton_full_document_forwards_native_options() {
     use crate::numerical::BVP_CorrectionNewton::{
         CorrectionNewtonMatrixLayout, CorrectionNewtonTelemetryMode,

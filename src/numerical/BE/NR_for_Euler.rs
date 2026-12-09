@@ -1,4 +1,7 @@
 use super::{BeDetailedStatistics, BeFailureKind, BeSymbolicAssemblyBackend, BeTelemetryMode};
+use crate::numerical::ivp_constraints::{
+    IvpStateBoundViolation, IvpStateBounds, IvpStateBoundsConfigError,
+};
 use crate::numerical::logging::{SolverLogGuard, SolverLogLevel, solver_info as info};
 use crate::symbolic::ivp_telemetry::{IvpTelemetry, IvpTelemetryMode, IvpTelemetrySnapshot};
 use crate::symbolic::symbolic_engine::Expr;
@@ -34,6 +37,8 @@ pub enum NreError {
     },
     SingularNewtonMatrix,
     NonFiniteNewtonState,
+    StateBoundViolation(IvpStateBoundViolation),
+    StateBoundsConfiguration(IvpStateBoundsConfigError),
     NonConvergence {
         max_iterations: usize,
     },
@@ -65,6 +70,8 @@ impl std::fmt::Display for NreError {
             }
             Self::SingularNewtonMatrix => write!(f, "Newton matrix is singular"),
             Self::NonFiniteNewtonState => write!(f, "Newton iteration produced a non-finite state"),
+            Self::StateBoundViolation(violation) => write!(f, "{violation}"),
+            Self::StateBoundsConfiguration(error) => write!(f, "invalid state bounds: {error}"),
             Self::NonConvergence { max_iterations } => {
                 write!(
                     f,
@@ -75,7 +82,15 @@ impl std::fmt::Display for NreError {
     }
 }
 
-impl std::error::Error for NreError {}
+impl std::error::Error for NreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::StateBoundViolation(error) => Some(error),
+            Self::StateBoundsConfiguration(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 /// Selects how NRE obtains the timestep used by a Newton solve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,12 +115,14 @@ fn finite_difference_jacobian(
     fun: &dyn Fn(f64, &DVector<f64>) -> DVector<f64>,
     t: f64,
     y: &DVector<f64>,
+    state_bounds: Option<&IvpStateBounds>,
     mut on_rhs_evaluation: impl FnMut(),
 ) -> Result<DMatrix<f64>, NreError> {
     let n = y.len();
     if n == 0 {
         return Ok(DMatrix::zeros(0, 0));
     }
+    validate_state_bounds(state_bounds, t, y)?;
     on_rhs_evaluation();
     let f0 = fun(t, y);
     validate_residual(&f0, n)?;
@@ -115,6 +132,7 @@ fn finite_difference_jacobian(
     for col in 0..n {
         let h = eps_base * (1.0 + y[col].abs());
         y_pert[col] += h;
+        validate_state_bounds(state_bounds, t, &y_pert)?;
         on_rhs_evaluation();
         let f1 = fun(t, &y_pert);
         y_pert[col] = y[col];
@@ -124,6 +142,22 @@ fn finite_difference_jacobian(
         }
     }
     Ok(jac)
+}
+
+fn validate_state_bounds(
+    state_bounds: Option<&IvpStateBounds>,
+    time: f64,
+    state: &DVector<f64>,
+) -> Result<(), NreError> {
+    if let Some(bounds) = state_bounds {
+        bounds
+            .validate_dimension(state.len())
+            .map_err(NreError::StateBoundsConfiguration)?;
+        if let Some(violation) = bounds.violation(time, state.as_slice()) {
+            return Err(NreError::StateBoundViolation(violation));
+        }
+    }
+    Ok(())
 }
 // solve algebraic nonlinear system with free parameter t
 //#[derive(Debug)]
@@ -286,6 +320,7 @@ pub struct NRE {
     symbolic_assembly_backend: BeSymbolicAssemblyBackend,
     detailed_statistics: Arc<Mutex<BeDetailedStatistics>>,
     logging_level: SolverLogLevel,
+    state_bounds: Option<IvpStateBounds>,
 }
 
 impl Display for NRE {
@@ -344,6 +379,7 @@ impl NRE {
             symbolic_assembly_backend: BeSymbolicAssemblyBackend::default(),
             detailed_statistics: Arc::new(Mutex::new(BeDetailedStatistics::default())),
             logging_level: SolverLogLevel::Off,
+            state_bounds: None,
         }
     }
 
@@ -406,6 +442,35 @@ impl NRE {
 
     pub fn set_step_mode(&mut self, step_mode: NreStepMode) {
         self.step_mode = step_mode;
+    }
+
+    /// Installs optional hard bounds checked before every RHS/Jacobian probe.
+    pub fn try_set_state_bounds(&mut self, bounds: Option<IvpStateBounds>) -> Result<(), NreError> {
+        if let Some(bounds) = &bounds {
+            bounds
+                .validate_dimension(self.initial_guess.len())
+                .map_err(NreError::StateBoundsConfiguration)?;
+            if let Some(violation) = bounds.violation(self.t, self.initial_guess.as_slice()) {
+                return Err(NreError::StateBoundViolation(violation));
+            }
+            bounds
+                .validate_dimension(self.y.len())
+                .map_err(NreError::StateBoundsConfiguration)?;
+            if let Some(violation) = bounds.violation(self.t, self.y.as_slice()) {
+                return Err(NreError::StateBoundViolation(violation));
+            }
+        }
+        self.state_bounds = bounds;
+        Ok(())
+    }
+
+    fn validate_bounded_state(&self, time: f64, state: &DVector<f64>) -> Result<(), NreError> {
+        if let Some(bounds) = &self.state_bounds {
+            if let Some(violation) = bounds.violation(time, state.as_slice()) {
+                return Err(NreError::StateBoundViolation(violation));
+            }
+        }
+        Ok(())
     }
 
     pub fn generated_backend_config(&self) -> &SymbolicIvpGeneratedBackendConfig {
@@ -840,6 +905,7 @@ impl NRE {
                 "maximum step must be finite and positive",
             ));
         }
+        self.validate_bounded_state(t, y)?;
         self.clear_finite_difference_error();
         let f = (self.fun)(t, y);
         let jac = self.jac.as_mut().ok_or(NreError::InvalidConfiguration(
@@ -922,6 +988,7 @@ impl NRE {
         };
 
         let fd_error = Arc::clone(&self.finite_difference_error);
+        let fd_state_bounds = self.state_bounds.clone();
         let wrapped_jac: Box<dyn FnMut(f64, &DVector<f64>) -> DMatrix<f64>> =
             match jac {
                 Some(jac_fun) => match self.telemetry_mode {
@@ -964,8 +1031,13 @@ impl NRE {
                     let fd_fun = Arc::clone(&fun);
                     match self.telemetry_mode {
                         BeTelemetryMode::Off => Box::new(move |t, y| {
-                            match finite_difference_jacobian(fd_fun.as_ref().as_ref(), t, y, || {})
-                            {
+                            match finite_difference_jacobian(
+                                fd_fun.as_ref().as_ref(),
+                                t,
+                                y,
+                                fd_state_bounds.as_ref(),
+                                || {},
+                            ) {
                                 Ok(out) => out,
                                 Err(error) => {
                                     *fd_error
@@ -984,6 +1056,7 @@ impl NRE {
                                     fd_fun.as_ref().as_ref(),
                                     t,
                                     y,
+                                    fd_state_bounds.as_ref(),
                                     || {
                                         detailed_stats
                                             .lock()
@@ -1012,6 +1085,7 @@ impl NRE {
                                     fd_fun.as_ref().as_ref(),
                                     t,
                                     y,
+                                    fd_state_bounds.as_ref(),
                                     || {},
                                 ) {
                                     Ok(out) => out,
@@ -1038,6 +1112,7 @@ impl NRE {
                                     fd_fun.as_ref().as_ref(),
                                     t,
                                     y,
+                                    fd_state_bounds.as_ref(),
                                     || {
                                         detailed_stats
                                             .lock()
@@ -1091,6 +1166,7 @@ impl NRE {
         }
         let t = self.t;
         let y = &self.y;
+        self.validate_bounded_state(t, y)?;
         self.clear_finite_difference_error();
         let f = (self.fun)(t, &y);
         let mut new_j = self.jac.as_mut().ok_or(NreError::InvalidConfiguration(
@@ -1144,6 +1220,7 @@ impl NRE {
         if !new_y.iter().all(|value| value.is_finite()) {
             return Err(NreError::NonFiniteNewtonState);
         }
+        self.validate_bounded_state(t, &new_y)?;
         Ok(new_y)
     }
     // main function to solve the system of equations
@@ -1328,6 +1405,7 @@ mod tests {
             &|_, y| DVector::from_vec(vec![y[0] * y[0] + y[1], y[0] * y[1]]),
             0.0,
             &state,
+            None,
             || rhs_calls += 1,
         )
         .unwrap();

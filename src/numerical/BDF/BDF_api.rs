@@ -126,7 +126,8 @@
 //! - Clear error messages for debugging
 
 use crate::numerical::BDF::BDF_solver::{
-    BDF, BdfConfigurationError, BdfJacobian, BdfLinearBackend, BdfOperationCounters, BdfStepError,
+    BDF, BdfConfigurationError, BdfDenseOutputError, BdfJacobian, BdfLinearBackend,
+    BdfOperationCounters, BdfStepError,
 };
 pub use crate::numerical::BDF::BDF_solver::{BdfJacobianCallbackError, BdfJacobianSource};
 use crate::numerical::logging::SolverLogLevel;
@@ -149,6 +150,12 @@ extern crate nalgebra as na;
 use crate::Utils::plots::plots_ref;
 use crate::numerical::BDF::common::NumberOrVec;
 use crate::numerical::CancellationToken;
+use crate::numerical::interpolation::trajectory_sampling::SampleGrid;
+use crate::numerical::ivp_constraints::{IvpStateBoundViolation, IvpStateBounds};
+use crate::numerical::ivp_events::{
+    IvpEventConfigError, IvpEventDefinition, IvpEventEvaluationError, IvpEventMonitor,
+    IvpEventOccurrence, IvpEventOptions, IvpEventScanError, PreparedIvpEvents,
+};
 use na::{DMatrix, DVector};
 
 use csv::Writer;
@@ -296,7 +303,53 @@ pub enum BdfStatus {
     Failed,
     Cancelled,
     StoppedByCondition,
+    /// A terminal event was localized inside an accepted interval. The
+    /// published trajectory ends at the root; native BDF history remains at
+    /// the full accepted endpoint and must not be continued.
+    StoppedByEvent,
 }
+
+/// Typed error from configuring or evaluating native BDF sampled output.
+#[derive(Debug)]
+pub enum BdfSamplingError {
+    DenseOutput(BdfDenseOutputError),
+    IntervalMismatch {
+        solver_start: f64,
+        solver_end: f64,
+        grid_start: f64,
+        grid_end: f64,
+    },
+    AllocationFailed {
+        requested_samples: usize,
+    },
+    MustBeConfiguredBeforePreparation,
+}
+
+impl std::fmt::Display for BdfSamplingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DenseOutput(error) => write!(f, "BDF native dense sampling failed: {error}"),
+            Self::IntervalMismatch {
+                solver_start,
+                solver_end,
+                grid_start,
+                grid_end,
+            } => write!(
+                f,
+                "sample grid [{grid_start}, {grid_end}] does not match BDF interval [{solver_start}, {solver_end}]"
+            ),
+            Self::AllocationFailed { requested_samples } => write!(
+                f,
+                "could not reserve storage for {requested_samples} BDF samples"
+            ),
+            Self::MustBeConfiguredBeforePreparation => {
+                f.write_str("BDF sample grid must be configured before backend preparation")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BdfSamplingError {}
 
 /// Typed failure from preparing or integrating one BDF problem.
 #[derive(Debug)]
@@ -309,6 +362,11 @@ pub enum BdfSolveError {
     InvalidMaxSteps,
     InvalidContinuationBound,
     ContinuationRequiresPreparedBackend,
+    EventConfiguration(IvpEventConfigError),
+    EventEvaluation(IvpEventEvaluationError),
+    EventScan(IvpEventScanError<BdfDenseOutputError>),
+    Sampling(BdfSamplingError),
+    TerminalEventRequiresFreshRestart,
 }
 
 impl std::fmt::Display for BdfSolveError {
@@ -332,6 +390,13 @@ impl std::fmt::Display for BdfSolveError {
             Self::ContinuationRequiresPreparedBackend => f.write_str(
                 "prepare and solve the BDF model before starting a continuation segment",
             ),
+            Self::EventConfiguration(error) => write!(f, "invalid BDF event configuration: {error}"),
+            Self::EventEvaluation(error) => write!(f, "BDF event evaluation failed: {error}"),
+            Self::EventScan(error) => write!(f, "BDF accepted-step event scan failed: {error}"),
+            Self::Sampling(error) => write!(f, "BDF sampled output failed: {error}"),
+            Self::TerminalEventRequiresFreshRestart => f.write_str(
+                "BDF stopped at an interior terminal event; start a fresh solve from the event state instead of continuing native history",
+            ),
         }
     }
 }
@@ -346,7 +411,12 @@ impl std::error::Error for BdfSolveError {
             | Self::Cancelled { .. }
             | Self::InvalidMaxSteps
             | Self::InvalidContinuationBound
-            | Self::ContinuationRequiresPreparedBackend => None,
+            | Self::ContinuationRequiresPreparedBackend
+            | Self::TerminalEventRequiresFreshRestart => None,
+            Self::EventConfiguration(error) => Some(error),
+            Self::EventEvaluation(error) => Some(error),
+            Self::EventScan(error) => Some(error),
+            Self::Sampling(error) => Some(error),
         }
     }
 }
@@ -373,6 +443,7 @@ impl BdfStatus {
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
             Self::StoppedByCondition => "stopped_by_condition",
+            Self::StoppedByEvent => "stopped_by_event",
         }
     }
 }
@@ -435,6 +506,8 @@ pub struct BdfSolverOptions {
     pub max_steps: usize,
     /// Per-solver Rust log threshold. Off by default; the host owns the log sink.
     pub logging_level: SolverLogLevel,
+    /// Optional output times evaluated by BDF's native Nordsieck extension.
+    pub sample_grid: Option<SampleGrid>,
 }
 
 impl BdfSolverOptions {
@@ -528,7 +601,23 @@ impl BdfSolverOptions {
             telemetry_mode: BdfTelemetryMode::Off,
             max_steps: 1_000_000,
             logging_level: SolverLogLevel::Off,
+            sample_grid: None,
         }
+    }
+
+    /// Request native Nordsieck samples on a validated time grid.
+    pub fn try_with_sample_grid(mut self, grid: SampleGrid) -> Result<Self, BdfSamplingError> {
+        let (grid_start, grid_end) = grid.interval();
+        if grid_start != self.t0 || grid_end != self.t_bound {
+            return Err(BdfSamplingError::IntervalMismatch {
+                solver_start: self.t0,
+                solver_end: self.t_bound,
+                grid_start,
+                grid_end,
+            });
+        }
+        self.sample_grid = Some(grid);
+        Ok(self)
     }
 
     /// Applies one explicit generated-backend config.
@@ -709,6 +798,9 @@ pub struct ODEsolver {
     t_result: DVector<f64>,
     /// Solution matrix: rows = time points, columns = variables
     y_result: DMatrix<f64>,
+    /// Optional samples evaluated from the accepted-step Nordsieck extension.
+    sample_grid: Option<SampleGrid>,
+    sampled_result: Option<(DVector<f64>, DMatrix<f64>)>,
     /// Optional stop conditions: variable_name → target_value
     stop_condition: Option<Vec<(usize, f64)>>,
     /// Optional symbolic equation parameters used by `f(t, y, p)`.
@@ -751,8 +843,46 @@ pub struct ODEsolver {
     native_rhs: Option<BdfNativeRhs>,
     /// Optional pure numerical Jacobian lifecycle for `f(t, y)` callbacks.
     native_jacobian_source: Option<BdfNativeJacobianSource>,
+    state_bounds: Option<IvpStateBounds>,
+    pending_state_bound_violation: Option<IvpStateBoundViolation>,
+    events: Option<IvpEventMonitor>,
 }
 impl ODEsolver {
+    /// Configure optional hard state bounds before backend preparation.
+    ///
+    /// Bounds apply to initialization probes, finite-difference Jacobian
+    /// probes, predictors and Newton trial states. This setting is immutable
+    /// after callback/runtime preparation so changing it cannot silently
+    /// replace an active BDF history.
+    pub fn try_set_state_bounds(
+        &mut self,
+        bounds: Option<IvpStateBounds>,
+    ) -> Result<(), BdfSolveError> {
+        if self.backend_prepared {
+            return Err(BdfSolveError::Configuration(
+                BdfConfigurationError::StateBoundsMustBeSetBeforePreparation,
+            ));
+        }
+        if let Some(bounds) = &bounds {
+            bounds.validate_dimension(self.y0.len()).map_err(|_| {
+                BdfSolveError::Configuration(BdfConfigurationError::StateBoundsDimension)
+            })?;
+            if let Some(violation) = bounds.violation(self.t0, self.y0.as_slice()) {
+                return Err(BdfSolveError::Configuration(
+                    BdfConfigurationError::StateBoundViolation(violation),
+                ));
+            }
+        }
+        self.state_bounds = bounds;
+        Ok(())
+    }
+
+    /// Builder for a prepared BDF task with optional hard state limits.
+    pub fn with_state_bounds(mut self, bounds: IvpStateBounds) -> Result<Self, BdfSolveError> {
+        self.try_set_state_bounds(Some(bounds))?;
+        Ok(self)
+    }
+
     /// Creates a new ODE solver through the legacy method-string interface.
     /// Prefer [`BdfSolverOptions::for_bdf`] and [`Self::new_with_options`] for
     /// new code. Any method other than `"BDF"` is rejected immediately.
@@ -856,6 +986,8 @@ impl ODEsolver {
 
             t_result: DVector::zeros(1),
             y_result: DMatrix::zeros(1, 1),
+            sample_grid: None,
+            sampled_result: None,
             stop_condition: None,
             equation_parameters: None,
             equation_parameter_values: None,
@@ -879,6 +1011,9 @@ impl ODEsolver {
             prepared_jacobian_into_factory: None,
             native_rhs: None,
             native_jacobian_source: None,
+            state_bounds: None,
+            pending_state_bound_violation: None,
+            events: None,
         }
     }
 
@@ -907,6 +1042,7 @@ impl ODEsolver {
         solver.lambdify_execution_policy = options.lambdify_execution_policy;
         solver.set_telemetry_mode(options.telemetry_mode);
         solver.set_logging_level(options.logging_level);
+        solver.sample_grid = options.sample_grid;
         solver
     }
 
@@ -1411,6 +1547,57 @@ impl ODEsolver {
         self.stop_condition = None;
     }
 
+    /// Configure scalar events over the accepted BDF trajectory. Event
+    /// expressions are prepared once and evaluated only when this opt-in
+    /// monitor is present. A terminal root ends this segment; native BDF
+    /// history remains at the accepted step endpoint, so continuation from
+    /// that history is rejected and a fresh solve must start at the root.
+    pub fn try_set_events(
+        &mut self,
+        definitions: Vec<IvpEventDefinition>,
+        options: IvpEventOptions,
+    ) -> Result<(), BdfSolveError> {
+        let prepared = PreparedIvpEvents::prepare(
+            definitions,
+            &self.arg,
+            &self.values,
+            self.equation_parameters.as_deref().unwrap_or(&[]),
+        )
+        .map_err(BdfSolveError::EventConfiguration)?;
+        let parameters = self
+            .equation_parameter_values
+            .as_ref()
+            .map_or(&[][..], |values| values.as_slice());
+        let monitor = IvpEventMonitor::new(prepared, options, parameters, self.y0.len())
+            .map_err(BdfSolveError::EventEvaluation)?;
+        self.events = Some(monitor);
+        Ok(())
+    }
+
+    /// Disable BDF event monitoring without changing the prepared IVP model.
+    pub fn clear_events(&mut self) {
+        self.events = None;
+    }
+
+    /// Occurrences recorded for the current/most recent event-enabled solve.
+    pub fn event_occurrences(&self) -> Option<&[IvpEventOccurrence]> {
+        self.events.as_ref().map(IvpEventMonitor::occurrences)
+    }
+
+    pub fn events_configured(&self) -> bool {
+        self.events.is_some()
+    }
+
+    pub fn reset_event_attempt(&mut self) {
+        if let Some(events) = self.events.as_mut() {
+            events.reset_attempt();
+        }
+    }
+
+    pub fn terminal_event_occurred(&self) -> bool {
+        self.status == BdfStatus::StoppedByEvent
+    }
+
     /// Declares symbolic parameter names used by the IVP right-hand side.
     pub fn set_equation_parameters(&mut self, params: Option<&[&str]>) {
         self.equation_parameters =
@@ -1462,6 +1649,9 @@ impl ODEsolver {
         let _logging_scope = crate::numerical::logging::SolverLogGuard::enter(self.logging_level);
         if !self.backend_prepared {
             return Err(BdfSolveError::ContinuationRequiresPreparedBackend);
+        }
+        if self.status == BdfStatus::StoppedByEvent {
+            return Err(BdfSolveError::TerminalEventRequiresFreshRestart);
         }
         if self.max_steps == 0 {
             return Err(BdfSolveError::InvalidMaxSteps);
@@ -1610,7 +1800,7 @@ impl ODEsolver {
             BdfJacobianSource::FiniteDifference
         };
         solver_instance
-            .try_set_initial_with_jacobian_source(
+            .try_set_initial_with_jacobian_source_and_optional_state_bounds(
                 wrapped_fun,
                 self.t0,
                 self.y0.clone(),
@@ -1623,6 +1813,7 @@ impl ODEsolver {
                 self.vectorized,
                 self.first_step
                     .filter(|first_step| *first_step <= (self.t_bound - self.t0).abs()),
+                self.state_bounds.as_ref(),
             )
             .map_err(BdfSolveError::Configuration)?;
         if let Some(factory) = self.bdf_linear_backend_factory.as_ref() {
@@ -1661,6 +1852,7 @@ impl ODEsolver {
     /// Uses the symbolic engine to automatically compute ∂f/∂y analytically,
     /// which is crucial for stiff problem performance.
     pub fn try_generate(&mut self) -> Result<(), IvpBackendError> {
+        self.pending_state_bound_violation = None;
         self.validate_callback_options().map_err(|error| {
             IvpBackendError::InvalidArgumentSchema {
                 message: error.to_string(),
@@ -1807,7 +1999,7 @@ impl ODEsolver {
         Solver_instance.set_operation_counters_enabled(self.telemetry_mode.collects_counters());
         Solver_instance.set_operation_timings_enabled(self.telemetry_mode.collects_timings());
         Solver_instance
-            .try_set_initial_with_jacobian_source(
+            .try_set_initial_with_jacobian_source_and_optional_state_bounds(
                 wrapped_fun,
                 self.t0,
                 self.y0.clone(),
@@ -1819,9 +2011,13 @@ impl ODEsolver {
                 None,
                 self.vectorized,
                 self.first_step,
+                self.state_bounds.as_ref(),
             )
-            .map_err(|error| IvpBackendError::InvalidArgumentSchema {
-                message: error.to_string(),
+            .map_err(|error| {
+                self.record_state_bound_configuration_error(&error);
+                IvpBackendError::InvalidArgumentSchema {
+                    message: error.to_string(),
+                }
             })?;
         self.preparation_timings.runtime_initialization_ms =
             elapsed_ms(runtime_initialization_started);
@@ -1845,6 +2041,12 @@ impl ODEsolver {
     /// backend have already been prepared for continuation or restart.
     pub fn is_backend_prepared(&self) -> bool {
         self.backend_prepared
+    }
+
+    fn record_state_bound_configuration_error(&mut self, error: &BdfConfigurationError) {
+        if let BdfConfigurationError::StateBoundViolation(violation) = error {
+            self.pending_state_bound_violation = Some(*violation);
+        }
     }
 
     fn try_generate_native_numeric(&mut self) -> Result<(), BdfConfigurationError> {
@@ -1885,7 +2087,7 @@ impl ODEsolver {
         solver_instance.try_set_max_order_cap(self.max_bdf_order)?;
         solver_instance.set_operation_counters_enabled(self.telemetry_mode.collects_counters());
         solver_instance.set_operation_timings_enabled(self.telemetry_mode.collects_timings());
-        solver_instance.try_set_initial_with_jacobian_source(
+        solver_instance.try_set_initial_with_jacobian_source_and_optional_state_bounds(
             wrapped_fun,
             self.t0,
             self.y0.clone(),
@@ -1897,6 +2099,7 @@ impl ODEsolver {
             self.jac_sparsity.clone(),
             self.vectorized,
             self.first_step,
+            self.state_bounds.as_ref(),
         )?;
         self.preparation_timings.runtime_initialization_ms =
             elapsed_ms(runtime_initialization_started);
@@ -1974,7 +2177,7 @@ impl ODEsolver {
             self.timed_native_jacobian(factory(parameter_values_handle.clone())),
         );
         solver_instance
-            .try_set_initial_with_jacobian_source(
+            .try_set_initial_with_jacobian_source_and_optional_state_bounds(
                 wrapped_fun,
                 self.t0,
                 self.y0.clone(),
@@ -1986,9 +2189,13 @@ impl ODEsolver {
                 None,
                 self.vectorized,
                 self.first_step,
+                self.state_bounds.as_ref(),
             )
-            .map_err(|error| IvpBackendError::InvalidArgumentSchema {
-                message: error.to_string(),
+            .map_err(|error| {
+                self.record_state_bound_configuration_error(&error);
+                IvpBackendError::InvalidArgumentSchema {
+                    message: error.to_string(),
+                }
             })?;
         self.preparation_timings.runtime_initialization_ms =
             elapsed_ms(runtime_initialization_started);
@@ -2015,6 +2222,7 @@ impl ODEsolver {
         self.message = None;
         self.t_result = DVector::zeros(0);
         self.y_result = DMatrix::zeros(0, self.y0.len());
+        self.sampled_result = None;
     }
 
     fn timed_native_jacobian(
@@ -2122,6 +2330,17 @@ impl ODEsolver {
                 .then_some(std::time::Duration::ZERO);
             let snapshot = self.cancelled_snapshot(elapsed);
             self.publish_single_state_result(snapshot.current_time, &snapshot.current_state);
+            if let Some(grid) = &self.sample_grid {
+                let sampled = if grid.times().first() == Some(&self.t0) {
+                    (
+                        DVector::from_element(1, self.t0),
+                        DMatrix::from_row_slice(1, self.y0.len(), self.y0.as_slice()),
+                    )
+                } else {
+                    (DVector::zeros(0), DMatrix::zeros(0, self.y0.len()))
+                };
+                self.sampled_result = Some(sampled);
+            }
             self.status = BdfStatus::Cancelled;
             self.message = Some("BDF solve cancelled before backend preparation".to_string());
             return Err(BdfSolveError::Cancelled {
@@ -2138,7 +2357,14 @@ impl ODEsolver {
                 self.try_generate_native_numeric()
                     .map_err(BdfSolveError::Configuration)?;
             } else {
-                self.try_generate().map_err(BdfSolveError::Backend)?;
+                if let Err(error) = self.try_generate() {
+                    if let Some(violation) = self.pending_state_bound_violation.take() {
+                        return Err(BdfSolveError::Configuration(
+                            BdfConfigurationError::StateBoundViolation(violation),
+                        ));
+                    }
+                    return Err(BdfSolveError::Backend(error));
+                }
             }
         }
         self.try_main_loop_with_cancellation(cancellation)
@@ -2192,6 +2418,56 @@ impl ODEsolver {
         let mut times = Vec::new();
         let mut states = Vec::new();
         self.append_current_state(&mut times, &mut states);
+        self.sampled_result = None;
+        let mut sample_index = 0usize;
+        let mut sampled_times = Vec::new();
+        let mut sampled_values = Vec::new();
+        let mut sample_scratch = Vec::new();
+        if let Some(grid) = &self.sample_grid {
+            let value_count =
+                grid.len()
+                    .checked_mul(self.y0.len())
+                    .ok_or(BdfSolveError::Sampling(
+                        BdfSamplingError::AllocationFailed {
+                            requested_samples: grid.len(),
+                        },
+                    ))?;
+            sampled_times.try_reserve_exact(grid.len()).map_err(|_| {
+                BdfSolveError::Sampling(BdfSamplingError::AllocationFailed {
+                    requested_samples: grid.len(),
+                })
+            })?;
+            sampled_values.try_reserve_exact(value_count).map_err(|_| {
+                BdfSolveError::Sampling(BdfSamplingError::AllocationFailed {
+                    requested_samples: grid.len(),
+                })
+            })?;
+            sample_scratch
+                .try_reserve_exact(self.y0.len())
+                .map_err(|_| {
+                    BdfSolveError::Sampling(BdfSamplingError::AllocationFailed {
+                        requested_samples: grid.len(),
+                    })
+                })?;
+            sample_scratch.resize(self.y0.len(), 0.0);
+            if grid.times().first() == Some(&self.Solver_instance.t) {
+                sampled_times.push(self.Solver_instance.t);
+                sampled_values.extend_from_slice(self.Solver_instance.y.as_slice());
+                sample_index = 1;
+            }
+        }
+
+        if let Some(events) = self.events.as_mut() {
+            let parameters = self
+                .equation_parameter_values
+                .as_ref()
+                .map_or(&[][..], |values| values.as_slice());
+            if let Err(error) = events.set_parameters(parameters).and_then(|()| {
+                events.initialize(self.Solver_instance.t, self.Solver_instance.y.as_slice())
+            }) {
+                return Err(BdfSolveError::EventEvaluation(error));
+            }
+        }
 
         if self.check_stop_condition(&self.Solver_instance.y) {
             self.status = BdfStatus::StoppedByCondition;
@@ -2235,12 +2511,101 @@ impl ODEsolver {
                 break;
             }
 
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                if let Err(error) = self.collect_native_samples_for_last_step(
+                    &mut sample_index,
+                    self.Solver_instance.t,
+                    &mut sample_scratch,
+                    &mut sampled_times,
+                    &mut sampled_values,
+                ) {
+                    self.append_current_state(&mut times, &mut states);
+                    self.status = BdfStatus::Failed;
+                    failure = Some(BdfSolveError::Sampling(error));
+                    break;
+                }
+                self.append_current_state(&mut times, &mut states);
+                self.status = BdfStatus::Cancelled;
+                let elapsed = solve_start.map(|start| start.elapsed());
+                failure = Some(BdfSolveError::Cancelled {
+                    snapshot: Box::new(self.cancelled_snapshot(elapsed)),
+                });
+                self.message = failure.as_ref().map(ToString::to_string);
+                break;
+            }
+
+            let terminal_event = if let Some(events) = self.events.as_mut() {
+                let accepted_time = self.Solver_instance.t;
+                let accepted_state = &self.Solver_instance.y;
+                match events.scan_accepted_segment(
+                    accepted_time,
+                    accepted_state.as_slice(),
+                    |time, output| {
+                        self.Solver_instance
+                            .evaluate_last_accepted_step_into(time, output)
+                    },
+                ) {
+                    Ok(terminal) => terminal,
+                    Err(error) => {
+                        if let Err(error) = self.collect_native_samples_for_last_step(
+                            &mut sample_index,
+                            self.Solver_instance.t,
+                            &mut sample_scratch,
+                            &mut sampled_times,
+                            &mut sampled_values,
+                        ) {
+                            self.append_current_state(&mut times, &mut states);
+                            self.status = BdfStatus::Failed;
+                            failure = Some(BdfSolveError::Sampling(error));
+                            break;
+                        }
+                        self.append_current_state(&mut times, &mut states);
+                        self.status = BdfStatus::Failed;
+                        failure = Some(BdfSolveError::EventScan(error));
+                        break;
+                    }
+                }
+            } else {
+                false
+            };
+
             let collection_start = self.telemetry_mode.collects_timings().then(Instant::now);
-            self.append_current_state(&mut times, &mut states);
+            let sample_end = if terminal_event {
+                self.events
+                    .as_ref()
+                    .and_then(IvpEventMonitor::terminal_occurrence)
+                    .map_or(self.Solver_instance.t, |occurrence| occurrence.time)
+            } else {
+                self.Solver_instance.t
+            };
+            if let Err(error) = self.collect_native_samples_for_last_step(
+                &mut sample_index,
+                sample_end,
+                &mut sample_scratch,
+                &mut sampled_times,
+                &mut sampled_values,
+            ) {
+                self.append_current_state(&mut times, &mut states);
+                self.status = BdfStatus::Failed;
+                failure = Some(BdfSolveError::Sampling(error));
+                break;
+            }
+            if terminal_event {
+                let occurrence = self
+                    .events
+                    .as_ref()
+                    .and_then(IvpEventMonitor::terminal_occurrence)
+                    .expect("terminal scan must retain its localized occurrence");
+                times.push(occurrence.time);
+                states.push(DVector::from_column_slice(&occurrence.state));
+                self.status = BdfStatus::StoppedByEvent;
+            } else {
+                self.append_current_state(&mut times, &mut states);
+            }
             if let Some(start) = collection_start {
                 output_collection_ms += start.elapsed().as_secs_f64() * 1_000.0;
             }
-            if self.status != BdfStatus::Finished
+            if self.status == BdfStatus::Running
                 && self.check_stop_condition(&self.Solver_instance.y)
             {
                 self.status = BdfStatus::StoppedByCondition;
@@ -2257,6 +2622,11 @@ impl ODEsolver {
         }
         self.y_result = DMatrix::from_vec(cols, rows, flat).transpose();
         self.t_result = DVector::from_vec(times);
+        if self.sample_grid.is_some() {
+            let rows = sampled_times.len();
+            let values = DMatrix::from_row_slice(rows, cols, &sampled_values);
+            self.sampled_result = Some((DVector::from_vec(sampled_times), values));
+        }
         let assembly_ms = assembly_start.map(|start| start.elapsed().as_secs_f64() * 1_000.0);
         let solve_ms = solve_start.map(|start| start.elapsed().as_secs_f64() * 1_000.0);
 
@@ -2380,6 +2750,61 @@ impl ODEsolver {
         y.push(self.Solver_instance.y.clone());
     }
 
+    fn collect_native_samples_for_last_step(
+        &self,
+        next_sample: &mut usize,
+        through_time: f64,
+        scratch: &mut [f64],
+        sampled_times: &mut Vec<f64>,
+        sampled_values: &mut Vec<f64>,
+    ) -> Result<(), BdfSamplingError> {
+        let Some(grid) = &self.sample_grid else {
+            return Ok(());
+        };
+        let (step_start, step_end) = self.Solver_instance.last_accepted_step_interval().ok_or(
+            BdfSamplingError::DenseOutput(BdfDenseOutputError::NoAcceptedStep),
+        )?;
+        let forward = step_end > step_start;
+        if (forward && (through_time < step_start || through_time > step_end))
+            || (!forward && (through_time > step_start || through_time < step_end))
+        {
+            return Err(BdfSamplingError::DenseOutput(
+                BdfDenseOutputError::TimeOutsideAcceptedInterval {
+                    time: through_time,
+                    start: step_start,
+                    end: step_end,
+                },
+            ));
+        }
+        while *next_sample < grid.len() {
+            let time = grid.times()[*next_sample];
+            let after_start = if forward {
+                time > step_start
+            } else {
+                time < step_start
+            };
+            let reached = if forward {
+                time <= through_time
+            } else {
+                time >= through_time
+            };
+            if !after_start {
+                *next_sample += 1;
+                continue;
+            }
+            if !reached {
+                break;
+            }
+            self.Solver_instance
+                .evaluate_last_accepted_step_into(time, scratch)
+                .map_err(BdfSamplingError::DenseOutput)?;
+            sampled_times.push(time);
+            sampled_values.extend_from_slice(scratch);
+            *next_sample += 1;
+        }
+        Ok(())
+    }
+
     fn cancelled_snapshot(&self, elapsed: Option<std::time::Duration>) -> BdfCancelledSnapshot {
         let (current_time, current_state, counters) = if self.backend_prepared {
             (
@@ -2441,7 +2866,7 @@ impl ODEsolver {
     fn integration_is_finished(&self) -> bool {
         matches!(
             self.status,
-            BdfStatus::Finished | BdfStatus::StoppedByCondition
+            BdfStatus::Finished | BdfStatus::StoppedByCondition | BdfStatus::StoppedByEvent
         )
     }
 
@@ -2487,6 +2912,54 @@ impl ODEsolver {
     /// Rows of `y` correspond to entries in `t`, including the initial state.
     pub fn get_result_ref(&self) -> (&DVector<f64>, &DMatrix<f64>) {
         (&self.t_result, &self.y_result)
+    }
+
+    /// Configure optional native Nordsieck sampling for the next solve.
+    ///
+    /// Samples are evaluated inside the accepted-step loop; no extra RHS or
+    /// Jacobian callbacks are run. The ordinary accepted-step trajectory
+    /// remains available from [`Self::get_result_ref`].
+    pub fn try_set_sample_grid(&mut self, grid: &SampleGrid) -> Result<(), BdfSamplingError> {
+        if self.backend_prepared {
+            return Err(BdfSamplingError::MustBeConfiguredBeforePreparation);
+        }
+        let (grid_start, grid_end) = grid.interval();
+        if grid_start != self.t0 || grid_end != self.t_bound {
+            return Err(BdfSamplingError::IntervalMismatch {
+                solver_start: self.t0,
+                solver_end: self.t_bound,
+                grid_start,
+                grid_end,
+            });
+        }
+        self.sample_grid = Some(grid.clone());
+        self.sampled_result = None;
+        Ok(())
+    }
+
+    /// Builder form of [`Self::try_set_sample_grid`].
+    pub fn with_sample_grid(mut self, grid: &SampleGrid) -> Result<Self, BdfSamplingError> {
+        self.try_set_sample_grid(grid)?;
+        Ok(self)
+    }
+
+    /// Borrows the samples evaluated using BDF's native Nordsieck extension.
+    /// Returns `None` when sampling was not configured or no solve has
+    /// published sampled output yet.
+    pub fn sampled_result_ref(&self) -> Option<(&DVector<f64>, &DMatrix<f64>)> {
+        self.sampled_result
+            .as_ref()
+            .map(|(times, states)| (times, states))
+    }
+
+    /// Moves the retained trajectory out of the solver at an explicit
+    /// publication boundary, avoiding a full-size clone for transactional
+    /// segment owners. A subsequent restart repopulates these buffers.
+    pub(crate) fn take_result(&mut self) -> (DVector<f64>, DMatrix<f64>) {
+        (
+            std::mem::take(&mut self.t_result),
+            std::mem::take(&mut self.y_result),
+        )
     }
 
     /// Returns the current integration status.
@@ -2539,9 +3012,11 @@ impl ODEsolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::numerical::ivp_constraints::IvpStateBounds;
     use crate::symbolic::symbolic_engine::Expr;
     use crate::symbolic::symbolic_ivp_generated::SymbolicIvpAotBuildPolicy;
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn bdf_methodless_options_default_to_telemetry_off() {
@@ -2564,6 +3039,260 @@ mod tests {
         assert_eq!(solver.telemetry_mode, BdfTelemetryMode::Off);
         assert_eq!(solver.status_kind(), BdfStatus::Running);
         assert_eq!(solver.get_status(), "running");
+    }
+
+    #[test]
+    fn bdf_native_nordsieck_sampling_preserves_native_work_and_trajectory() {
+        let make_solver = || {
+            ODEsolver::new_with_options(
+                BdfSolverOptions::for_bdf(
+                    vec![Expr::parse_expression("y")],
+                    vec!["y".to_string()],
+                    "t".to_string(),
+                    0.0,
+                    DVector::from_vec(vec![1.0]),
+                    1.0,
+                    0.2,
+                    1e-10,
+                    1e-12,
+                    None,
+                    false,
+                    None,
+                )
+                .with_telemetry_mode(BdfTelemetryMode::Counters),
+            )
+        };
+
+        let mut baseline = make_solver();
+        baseline.try_solve().unwrap();
+
+        let grid = SampleGrid::uniform(0.0, 1.0, 101).unwrap();
+        let mut sampled = make_solver().with_sample_grid(&grid).unwrap();
+        sampled.try_solve().unwrap();
+
+        let (baseline_times, baseline_states) = baseline.get_result_ref();
+        let (native_times, native_states) = sampled.get_result_ref();
+        assert_eq!(native_times, baseline_times);
+        assert_eq!(native_states, baseline_states);
+        let baseline_stats = baseline.get_statistics();
+        let sampled_stats = sampled.get_statistics();
+        assert_eq!(sampled_stats.bdf_nfev_total, baseline_stats.bdf_nfev_total);
+        assert_eq!(sampled_stats.bdf_njev_total, baseline_stats.bdf_njev_total);
+
+        let (sample_times, sample_states) = sampled.sampled_result_ref().unwrap();
+        assert_eq!(sample_times.len(), grid.len());
+        assert_eq!(sample_states.shape(), (grid.len(), 1));
+        for (&time, state) in sample_times.iter().zip(sample_states.column(0).iter()) {
+            assert!((*state - time.exp()).abs() < 2e-8, "t={time}, y={state}");
+        }
+    }
+
+    #[test]
+    fn bdf_sample_grid_requires_matching_interval_and_preparation_boundary() {
+        let options = BdfSolverOptions::for_bdf(
+            vec![Expr::parse_expression("-y")],
+            vec!["y".to_string()],
+            "t".to_string(),
+            0.0,
+            DVector::from_vec(vec![1.0]),
+            1.0,
+            0.1,
+            1e-6,
+            1e-8,
+            None,
+            false,
+            None,
+        );
+        let mut solver = ODEsolver::new_with_options(options);
+        let mismatched = SampleGrid::uniform(0.0, 2.0, 5).unwrap();
+        assert!(matches!(
+            solver.try_set_sample_grid(&mismatched),
+            Err(BdfSamplingError::IntervalMismatch { .. })
+        ));
+        solver.try_generate().unwrap();
+        let matching = SampleGrid::uniform(0.0, 1.0, 5).unwrap();
+        assert!(matches!(
+            solver.try_set_sample_grid(&matching),
+            Err(BdfSamplingError::MustBeConfiguredBeforePreparation)
+        ));
+    }
+
+    #[test]
+    fn bdf_native_sampling_returns_only_reached_prefix_after_stop_condition() {
+        let grid = SampleGrid::uniform(0.0, 10.0, 101).unwrap();
+        let options = BdfSolverOptions::for_bdf(
+            vec![Expr::parse_expression("y")],
+            vec!["y".to_string()],
+            "t".to_string(),
+            0.0,
+            DVector::from_vec(vec![1.0]),
+            10.0,
+            0.001,
+            1e-8,
+            1e-3,
+            None,
+            false,
+            None,
+        );
+        let mut solver = ODEsolver::new_with_options(options)
+            .with_sample_grid(&grid)
+            .unwrap();
+        solver.set_stop_condition(HashMap::from([("y".to_string(), 2.0)]));
+        solver.try_solve().unwrap();
+
+        assert_eq!(solver.status_kind(), BdfStatus::StoppedByCondition);
+        let (native_times, _) = solver.get_result_ref();
+        let (sample_times, sample_states) = solver.sampled_result_ref().unwrap();
+        assert!(sample_times.len() < grid.len());
+        assert_eq!(sample_times.len(), sample_states.nrows());
+        assert_eq!(sample_times[0], 0.0);
+        assert!(sample_times[sample_times.len() - 1] <= native_times[native_times.len() - 1]);
+        assert!(sample_states[(sample_states.nrows() - 1, 0)] <= 2.0);
+    }
+
+    #[test]
+    fn bdf_native_sampling_handles_backward_integration() {
+        let grid = SampleGrid::uniform(1.0, 0.0, 51).unwrap();
+        let options = BdfSolverOptions::for_bdf(
+            vec![Expr::parse_expression("y")],
+            vec!["y".to_string()],
+            "t".to_string(),
+            1.0,
+            DVector::from_vec(vec![1.0f64.exp()]),
+            0.0,
+            0.05,
+            1e-10,
+            1e-12,
+            None,
+            false,
+            None,
+        );
+        let mut solver = ODEsolver::new_with_options(options)
+            .with_sample_grid(&grid)
+            .unwrap();
+        solver.try_solve().unwrap();
+
+        let (times, states) = solver.sampled_result_ref().unwrap();
+        assert_eq!(times.as_slice(), grid.times());
+        for (&time, state) in times.iter().zip(states.column(0).iter()) {
+            assert!((*state - time.exp()).abs() < 2e-8, "t={time}, y={state}");
+        }
+    }
+
+    #[test]
+    fn bdf_native_sampling_stops_at_terminal_event_root() {
+        let grid = SampleGrid::uniform(0.0, 2.0, 41).unwrap();
+        let options = BdfSolverOptions::for_bdf(
+            vec![Expr::parse_expression("-y")],
+            vec!["y".to_string()],
+            "t".to_string(),
+            0.0,
+            DVector::from_vec(vec![1.0]),
+            2.0,
+            0.1,
+            1e-9,
+            1e-11,
+            None,
+            false,
+            None,
+        );
+        let mut solver = ODEsolver::new_with_options(options)
+            .with_sample_grid(&grid)
+            .unwrap();
+        solver
+            .try_set_events(
+                vec![IvpEventDefinition::new(
+                    "half-life",
+                    Expr::parse_expression("y - 0.5"),
+                    crate::numerical::ivp_events::IvpEventDirection::Falling,
+                    true,
+                )],
+                IvpEventOptions::try_new(1.0e-9, 64, 16).unwrap(),
+            )
+            .unwrap();
+        solver.try_solve().unwrap();
+
+        assert_eq!(solver.status_kind(), BdfStatus::StoppedByEvent);
+        let event_time = solver.event_occurrences().unwrap()[0].time;
+        let (native_times, _) = solver.get_result_ref();
+        let (sample_times, _) = solver.sampled_result_ref().unwrap();
+        assert!((native_times[native_times.len() - 1] - event_time).abs() < 1e-8);
+        assert!(sample_times.iter().all(|time| *time <= event_time));
+        assert!(sample_times[sample_times.len() - 1] <= event_time);
+    }
+
+    #[test]
+    fn high_level_native_bdf_bounds_keep_fd_probe_failure_typed() {
+        let callback_calls = Arc::new(AtomicUsize::new(0));
+        let callback_counter = Arc::clone(&callback_calls);
+        let options = BdfSolverOptions::for_bdf(
+            vec![Expr::parse_expression("y")],
+            vec!["y".to_string()],
+            "t".to_string(),
+            0.0,
+            DVector::from_vec(vec![1.0]),
+            0.1,
+            0.01,
+            1e-6,
+            1e-8,
+            None,
+            false,
+            Some(0.01),
+        );
+        let mut solver = ODEsolver::new_with_options(options);
+        solver.set_native_ode_callbacks(
+            move |_t, y| {
+                callback_counter.fetch_add(1, Ordering::SeqCst);
+                DVector::from_element(1, y[0])
+            },
+            None::<fn(f64, &DVector<f64>) -> DMatrix<f64>>,
+        );
+        solver
+            .try_set_state_bounds(Some(
+                IvpStateBounds::try_new(vec![None], vec![Some(1.0)]).unwrap(),
+            ))
+            .unwrap();
+
+        let error = solver
+            .try_solve()
+            .expect_err("FD probe is outside the upper limit");
+        assert!(matches!(
+            error,
+            BdfSolveError::Configuration(BdfConfigurationError::StateBoundViolation(_))
+        ));
+        assert_eq!(callback_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn high_level_symbolic_bdf_bounds_reject_predictor_without_rhs_retry() {
+        let options = BdfSolverOptions::for_bdf(
+            vec![Expr::parse_expression("y")],
+            vec!["y".to_string()],
+            "t".to_string(),
+            0.0,
+            DVector::from_vec(vec![1.0]),
+            0.1,
+            0.1,
+            1e-6,
+            1e-8,
+            None,
+            false,
+            Some(0.1),
+        );
+        let mut solver = ODEsolver::new_with_options(options);
+        solver
+            .try_set_state_bounds(Some(
+                IvpStateBounds::try_new(vec![None], vec![Some(1.05)]).unwrap(),
+            ))
+            .unwrap();
+
+        let error = solver
+            .try_solve()
+            .expect_err("predictor exceeds the hard limit");
+        assert!(matches!(
+            error,
+            BdfSolveError::Step(BdfStepError::StateBoundViolation(_))
+        ));
     }
 
     #[test]

@@ -11,6 +11,7 @@ use super::{
     lambdify::{LambdifyPlan, LambdifyWorkspace},
     telemetry::{RadauFrontendStage, RadauTelemetry, RadauTelemetryMode},
 };
+use crate::numerical::ivp_constraints::IvpStateBounds;
 use crate::symbolic::ivp_telemetry::IvpLambdifyExecutionPolicy;
 use crate::symbolic::symbolic_engine::Expr;
 use crate::symbolic::symbolic_ivp::SparseSymbolicJacobian;
@@ -57,6 +58,7 @@ pub(crate) struct SymbolicCallbackSession<'a> {
     finite_difference_state: Vec<f64>,
     finite_difference_base: Vec<f64>,
     finite_difference_perturbed: Vec<f64>,
+    state_bounds: Option<IvpStateBounds>,
 }
 
 impl PreparedSymbolicCallbacks {
@@ -224,6 +226,7 @@ impl PreparedSymbolicCallbacks {
             finite_difference_state: Vec::new(),
             finite_difference_base: Vec::new(),
             finite_difference_perturbed: Vec::new(),
+            state_bounds: None,
         }
     }
 
@@ -432,6 +435,21 @@ impl<'a> SymbolicCallbackSession<'a> {
         }
     }
 
+    pub(crate) fn set_state_bounds(&mut self, bounds: Option<&IvpStateBounds>) {
+        self.state_bounds = bounds.cloned();
+    }
+
+    fn validate_state_bounds(&self, t: f64, state: &[f64]) -> Result<(), RadauError> {
+        if let Some(violation) = self
+            .state_bounds
+            .as_ref()
+            .and_then(|bounds| bounds.violation(t, state))
+        {
+            return Err(RadauError::StateBoundViolation(violation));
+        }
+        Ok(())
+    }
+
     /// Rebind values without recompiling or replacing callback storage.
     pub(crate) fn rebind_parameters(&mut self, values: &[f64]) -> Result<(), RadauError> {
         if values.len() != self.parameters.len() {
@@ -456,6 +474,7 @@ impl<'a> SymbolicCallbackSession<'a> {
         state: &[f64],
         output: &mut [f64],
     ) -> Result<(), RadauError> {
+        self.validate_state_bounds(t, state)?;
         // Keep the solver-level callback count distinct from the evaluator
         // count. The former counts logical residual requests; the latter
         // records frontend scalar evaluation work inside that request.
@@ -478,6 +497,7 @@ impl<'a> SymbolicCallbackSession<'a> {
         state: &[f64],
         output: &mut [f64],
     ) -> Result<(), RadauError> {
+        self.validate_state_bounds(t, state)?;
         if self.jacobian_source == RadauJacobianSource::FiniteDifference {
             return self.evaluate_finite_difference_jacobian(t, state, output);
         }
@@ -547,6 +567,7 @@ impl<'a> SymbolicCallbackSession<'a> {
                     h = eps;
                 }
                 probe_state[column] = state[column] + h;
+                self.validate_state_bounds(t, &probe_state)?;
                 self.evaluate_residual(t, &probe_state, &mut perturbed)?;
                 self.telemetry.record_finite_difference_probe();
                 probe_state[column] = state[column];
@@ -570,6 +591,7 @@ impl<'a> SymbolicCallbackSession<'a> {
         layout: RadauMatrixLayout,
         output: &mut [f64],
     ) -> Result<(), RadauError> {
+        self.validate_state_bounds(t, state)?;
         if self.jacobian_source == RadauJacobianSource::FiniteDifference {
             if layout != RadauMatrixLayout::Dense {
                 return Err(RadauUnsupportedRoute::StructuredJacobianCallbackRequired.into());
