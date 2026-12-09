@@ -118,6 +118,60 @@ impl IvpStateBoundViolation {
     pub fn upper(self) -> Option<f64> {
         self.upper
     }
+
+    /// Estimate a shorter retry step from the linear path between the accepted
+    /// state and a rejected trial. This estimate is not the event occurrence:
+    /// the event monitor determines that from the next accepted native segment
+    /// and its interpolation policy. No state is projected and no callback is
+    /// evaluated here.
+    pub(crate) fn estimate_linear_boundary_hit_time(
+        self,
+        start_time: f64,
+        start_state: &[f64],
+    ) -> Option<f64> {
+        self.estimate_linear_boundary_hit_time_over_interval(start_time, start_state, self.time)
+    }
+
+    pub(crate) fn estimate_linear_boundary_hit_time_over_interval(
+        self,
+        start_time: f64,
+        start_state: &[f64],
+        trial_time: f64,
+    ) -> Option<f64> {
+        let component = self.component;
+        let start_value = *start_state.get(component)?;
+        let boundary = if self.upper.is_some_and(|upper| self.value > upper) {
+            self.upper?
+        } else if self.lower.is_some_and(|lower| self.value < lower) {
+            self.lower?
+        } else {
+            return None;
+        };
+        let state_delta = self.value - start_value;
+        let time_delta = trial_time - start_time;
+        if !start_time.is_finite()
+            || !start_value.is_finite()
+            || !boundary.is_finite()
+            || !state_delta.is_finite()
+            || !time_delta.is_finite()
+            || state_delta == 0.0
+            || time_delta == 0.0
+        {
+            return None;
+        }
+        let fraction = (boundary - start_value) / state_delta;
+        if !fraction.is_finite() || !(0.0..1.0).contains(&fraction) {
+            return None;
+        }
+        let hit_time = start_time + time_delta * fraction;
+        if !hit_time.is_finite()
+            || (time_delta > 0.0 && !(start_time < hit_time && hit_time < trial_time))
+            || (time_delta < 0.0 && !(start_time > hit_time && hit_time > trial_time))
+        {
+            return None;
+        }
+        Some(hit_time)
+    }
 }
 
 impl PartialEq for IvpStateBoundViolation {

@@ -683,6 +683,37 @@ where
                         stage: RadauStage::StepControl,
                     });
                 }
+                Err(RadauError::StateBoundViolation(violation)) if events.is_some() => {
+                    let Some(hit_time) =
+                        violation.estimate_linear_boundary_hit_time(state.t, &state.y)
+                    else {
+                        return Err(RadauError::StateBoundViolation(violation));
+                    };
+                    let next_h_abs = (hit_time - state.t).abs();
+                    retries += 1;
+                    state.rejected_steps += 1;
+                    runner.record_step(false);
+                    if retries > config.max_retries
+                        || !next_h_abs.is_finite()
+                        || next_h_abs < minimum
+                        || next_h_abs >= h_abs
+                    {
+                        return Err(RadauError::StateBoundViolation(violation));
+                    }
+                    runner.invalidate_factor();
+                    retry_state = Some((next_h_abs, h_abs_old, error_norm_old));
+                    runner.record_adaptive_step(RadauAdaptiveStepTrace {
+                        h_abs,
+                        error_norm: f64::INFINITY,
+                        newton_iterations: 0,
+                        accepted: false,
+                        was_retry: rejected,
+                        next_h_abs,
+                        factor_invalidated: true,
+                        jacobian_refreshed: false,
+                    });
+                    rejected = true;
+                }
                 Err(RadauError::NewtonFailure { iterations }) => {
                     // Newton failure is recoverable at the controller level: the
                     // current trial is discarded and the step is retried with a

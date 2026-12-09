@@ -24,6 +24,8 @@ use crate::symbolic::codegen::rust_backend::codegen_aot_crate::{
 };
 use libloading::library_filename;
 use log::info;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -270,10 +272,8 @@ impl AotBuildRequest {
             self.crate_spec.crate_name, self.profile
         );
         let written = self.crate_spec.write_to_dir(&self.output_parent_dir)?;
-        let artifact_dir = written
-            .crate_dir
-            .join("target")
-            .join(self.profile.target_dir_component());
+        let target_dir = generated_target_dir(&written.crate_dir);
+        let artifact_dir = target_dir.join(self.profile.target_dir_component());
         let expected_rlib = artifact_dir.join(format!("lib{}.rlib", self.crate_spec.crate_name));
         let expected_cdylib = artifact_dir.join(library_filename(&self.crate_spec.crate_name));
         let mut cargo_program = "cargo".to_string();
@@ -295,6 +295,15 @@ impl AotBuildRequest {
         cargo_args.extend(self.extra_cargo_args.iter().cloned());
 
         let mut cargo_env = Vec::new();
+        if cfg!(windows) {
+            // Cargo's default target path nests under the generated crate and
+            // can exceed MSVC link.exe's practical path limit. Keep only the
+            // generated build outputs in a short, per-crate temp target dir.
+            cargo_env.push((
+                "CARGO_TARGET_DIR".to_string(),
+                target_dir.to_string_lossy().into_owned(),
+            ));
+        }
         let mut rustflags_parts = Vec::new();
         if let Some(rustflags) = &self.rustflags {
             rustflags_parts.push(rustflags.clone());
@@ -372,6 +381,16 @@ impl AotBuildRequest {
                             Ok(None) => {}
                             Err(quarantine_error) => return Err(quarantine_error),
                         }
+                        if let Some(target_dir) = build.artifact_dir.parent() {
+                            match quarantine_generated_tree(target_dir, &artifact_key) {
+                                Ok(Some(_)) => {
+                                    quarantine_attempted = true;
+                                    cleanup_completed = true;
+                                }
+                                Ok(None) => {}
+                                Err(quarantine_error) => return Err(quarantine_error),
+                            }
+                        }
                     }
                     last_error = Some(error);
                 }
@@ -386,6 +405,17 @@ impl AotBuildRequest {
         error.diagnostics.kind = AotFailureKind::RetryExhausted;
         Err(error)
     }
+}
+
+fn generated_target_dir(crate_dir: &Path) -> PathBuf {
+    if !cfg!(windows) {
+        return crate_dir.join("target");
+    }
+    let mut hasher = DefaultHasher::new();
+    crate_dir.hash(&mut hasher);
+    std::env::temp_dir()
+        .join("rst-aot")
+        .join(format!("{:016x}", hasher.finish()))
 }
 
 impl AotBuildResult {
@@ -621,6 +651,27 @@ mod tests {
         ))
     }
 
+    fn assert_generated_target_dir(result: &AotBuildResult, profile: AotBuildProfile) {
+        if cfg!(windows) {
+            let target_dir = result
+                .cargo_env
+                .iter()
+                .find(|(key, _)| key == "CARGO_TARGET_DIR")
+                .map(|(_, value)| PathBuf::from(value))
+                .expect("Windows generated builds use a short target directory");
+            assert!(target_dir.as_os_str().len() < 100);
+            assert_eq!(
+                result.artifact_dir,
+                target_dir.join(profile.target_dir_component())
+            );
+        } else {
+            assert!(result.cargo_env.is_empty());
+            assert!(result
+                .artifact_dir
+                .ends_with(Path::new("target").join(profile.target_dir_component())));
+        }
+    }
+
     #[test]
     fn build_request_materializes_generated_crate_and_release_command() {
         let prepared = sample_prepared_problem();
@@ -642,7 +693,7 @@ mod tests {
             result.cargo_args,
             vec!["build".to_string(), "--release".to_string()]
         );
-        assert!(result.cargo_env.is_empty());
+        assert_generated_target_dir(&result, AotBuildProfile::Release);
         assert_eq!(result.cargo_command_line(), "cargo build --release");
         assert!(result.written.cargo_toml.exists());
         assert_eq!(
@@ -672,12 +723,7 @@ mod tests {
 
         assert_eq!(result.cargo_args, vec!["build".to_string()]);
         assert_eq!(result.cargo_wrapper_program, None);
-        assert!(result.cargo_env.is_empty());
-        assert!(
-            result
-                .artifact_dir
-                .ends_with(Path::new("target").join("debug"))
-        );
+        assert_generated_target_dir(&result, AotBuildProfile::Debug);
         assert_eq!(
             result
                 .expected_rlib
@@ -718,9 +764,14 @@ mod tests {
         );
         assert_eq!(result.cargo_program, "cargo");
         assert_eq!(result.cargo_wrapper_program, Some("rustup".to_string()));
+        assert_generated_target_dir(&result, AotBuildProfile::Release);
         assert_eq!(
-            result.cargo_env,
-            vec![("RUSTFLAGS".to_string(), "-Z threads=8".to_string())]
+            result
+                .cargo_env
+                .iter()
+                .find(|(key, _)| key == "RUSTFLAGS")
+                .map(|(_, value)| value.as_str()),
+            Some("-Z threads=8")
         );
         assert_eq!(
             result.cargo_command_line(),

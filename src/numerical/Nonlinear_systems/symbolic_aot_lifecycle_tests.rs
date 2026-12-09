@@ -242,6 +242,7 @@ fn dense_nonlinear_aot_full_cycle_builds_resolves_and_links_successfully() {
     let mut cargo = Command::new(cargo_program());
     cargo
         .args(&build.cargo_args)
+        .envs(build.cargo_env.iter().map(|(key, value)| (key, value)))
         .current_dir(build.cargo_workdir());
     run_checked(
         &mut cargo,
@@ -316,6 +317,7 @@ fn parameterized_dense_nonlinear_aot_full_cycle_preserves_parameter_first_input_
     let mut cargo = Command::new(cargo_program());
     cargo
         .args(&build.cargo_args)
+        .envs(build.cargo_env.iter().map(|(key, value)| (key, value)))
         .current_dir(build.cargo_workdir());
     run_checked(
         &mut cargo,

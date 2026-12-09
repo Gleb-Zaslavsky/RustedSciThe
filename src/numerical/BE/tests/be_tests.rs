@@ -346,7 +346,7 @@ fn be_hard_bounds_reject_newton_trial_before_rhs_at_that_state() {
 }
 
 #[test]
-fn be_heuristic_fd_probe_respects_bounds_before_rhs() {
+fn be_heuristic_fd_probe_reverses_inward_and_respects_bounds() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -384,15 +384,15 @@ fn be_heuristic_fd_probe_respects_bounds_before_rhs() {
         ))
         .unwrap();
 
-    let error = solver
+    solver
         .try_solve()
-        .expect_err("FD perturbation crosses upper bound");
-    assert!(matches!(
-        error,
-        BeError::Newton(NreError::StateBoundViolation(_))
-    ));
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
-    assert_eq!(solver.trajectory().0.as_slice(), &[0.0]);
+        .expect("an inward finite-difference probe should allow the valid solve");
+    assert!(calls.load(Ordering::SeqCst) >= 2);
+    let (times, states) = solver.get_result();
+    let times = times.unwrap();
+    let states = states.unwrap();
+    assert_eq!(times[times.len() - 1], 0.1);
+    assert!(states.iter().all(|value| *value <= 1.0));
 }
 
 fn singular_newton_jac(_: f64, _: &DVector<f64>) -> DMatrix<f64> {

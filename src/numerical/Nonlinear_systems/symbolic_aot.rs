@@ -221,11 +221,12 @@ mod tests {
         .expect("fast AOT build request should materialize");
 
         assert_eq!(
-            result.cargo_env,
-            vec![(
-                "RUSTFLAGS".to_string(),
-                "-C opt-level=1 -C codegen-units=16".to_string()
-            )]
+            result
+                .cargo_env
+                .iter()
+                .find(|(key, _)| key == "RUSTFLAGS")
+                .map(|(_, value)| value.as_str()),
+            Some("-C opt-level=1 -C codegen-units=16")
         );
         assert_eq!(result.cargo_command_line(), "cargo build --release");
     }

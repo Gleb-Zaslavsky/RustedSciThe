@@ -287,14 +287,14 @@ fn empty_event_monitor_preserves_radau_trajectory_and_solver_counts() {
 }
 
 #[test]
-fn symbolic_finite_difference_bound_rejects_probe_before_evaluator() {
-    let problem = RadauProblem::new(vec![Expr::parse_expression("0")], vec!["y".to_owned()], "t");
+fn symbolic_finite_difference_bound_reverses_probe_inside_domain() {
+    let problem = RadauProblem::new(vec![Expr::parse_expression("-y")], vec!["y".to_owned()], "t");
     let mut solver = RadauSolver::prepare(
         problem,
         RadauConfig {
             t_bound: 0.1,
-            first_step: Some(0.01),
-            max_step: 0.01,
+            first_step: Some(0.013),
+            max_step: 0.03,
             jacobian_source: RadauJacobianSource::FiniteDifference,
             ..RadauConfig::default()
         },
@@ -302,14 +302,12 @@ fn symbolic_finite_difference_bound_rejects_probe_before_evaluator() {
     .unwrap();
     let bounds = IvpStateBounds::try_new(vec![None], vec![Some(1.0)]).unwrap();
 
-    let error = solver
+    let solution = solver
         .try_solve_with_state_bounds(&[1.0], &bounds)
-        .expect_err("finite-difference probe must obey the same hard bound");
-    assert_eq!(error.kind(), RadauErrorKind::StateBounds);
-    let violation = error.state_bound_violation().unwrap();
-    assert_eq!(violation.component(), 0);
-    assert!(violation.value() > 1.0);
-    assert_eq!(violation.upper(), Some(1.0));
+        .expect("finite-difference probe should reverse into the feasible region");
+    let (_, states) = solution.output_trajectory().unwrap();
+    assert!(states.iter().all(|value| *value <= 1.0));
+    assert!(states[(0, states.ncols() - 1)] < 1.0);
 }
 
 #[test]

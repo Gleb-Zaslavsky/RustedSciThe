@@ -1663,6 +1663,7 @@ impl BE {
         state_samples.extend(self.y.iter().copied());
         let mut t: Vec<f64> = vec![self.t];
         let mut step_count = 0usize;
+        let configured_step = self.h;
         while integr_status.is_none() {
             if cancellation.is_some_and(CancellationToken::is_cancelled) {
                 let error = BeError::Cancelled {
@@ -1714,11 +1715,35 @@ impl BE {
                 self.event_previous_state.copy_from_slice(self.y.as_slice());
             }
             let result = self.try_step_inner::<COUNTERS>();
+            let bound_violation = match &result {
+                Err(BeError::StateBoundViolation(violation))
+                | Err(BeError::Newton(NreError::StateBoundViolation(violation))) => {
+                    Some(*violation)
+                }
+                _ => None,
+            };
+            if let Some(violation) = bound_violation
+                && self.event_monitor.is_some()
+                && let Some(hit_time) =
+                    violation.estimate_linear_boundary_hit_time(step_start_time, self.y.as_slice())
+            {
+                let retry_step = (hit_time - step_start_time).abs();
+                if retry_step.is_finite() && retry_step > 0.0 {
+                    self.h = Some(retry_step);
+                    self.status = BeStatus::Running;
+                    self.message = None;
+                    self.last_error = None;
+                    step_count += 1;
+                    continue;
+                }
+            }
             let accepted_step = result.is_ok();
             if let Err(error) = result {
                 self.message = Some(error.to_string());
                 self.status = BeStatus::Failed;
                 self.last_error = Some(error);
+            } else if self.h != configured_step {
+                self.h = configured_step;
             }
             if COUNTERS {
                 self.statistics.step_calls = self.statistics.step_calls.saturating_add(1);

@@ -206,6 +206,7 @@ fn build_generated_crate_release(
     let mut cargo = Command::new(cargo_program());
     cargo
         .args(&result.cargo_args)
+        .envs(result.cargo_env.iter().map(|(key, value)| (key, value)))
         .current_dir(result.cargo_workdir());
     run_checked(&mut cargo, "release build for generated crate");
 

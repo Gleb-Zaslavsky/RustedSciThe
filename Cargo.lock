@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "RustedSciThe"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "ahash",
  "append-only-vec",

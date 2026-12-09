@@ -130,9 +130,15 @@ fn finite_difference_jacobian(
     let mut y_pert = y.clone();
     let eps_base = f64::EPSILON.sqrt();
     for col in 0..n {
-        let h = eps_base * (1.0 + y[col].abs());
+        let mut h = eps_base * (1.0 + y[col].abs());
         y_pert[col] += h;
-        validate_state_bounds(state_bounds, t, &y_pert)?;
+        if validate_state_bounds(state_bounds, t, &y_pert).is_err() {
+            y_pert[col] = y[col] - h;
+            if let Err(opposite_violation) = validate_state_bounds(state_bounds, t, &y_pert) {
+                return Err(opposite_violation);
+            }
+            h = -h;
+        }
         on_rhs_evaluation();
         let f1 = fun(t, &y_pert);
         y_pert[col] = y[col];

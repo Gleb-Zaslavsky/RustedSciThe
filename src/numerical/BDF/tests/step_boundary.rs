@@ -576,15 +576,16 @@ fn bdf_hard_bounds_reject_automatic_initial_step_probe_before_callback() {
 }
 
 #[test]
-fn bdf_hard_bounds_reject_finite_difference_probe_before_rhs_callback() {
+fn bdf_hard_bounds_reverse_finite_difference_probe_inside_upper_bound() {
     let callback_calls = Rc::new(Cell::new(0));
     let callback_calls_rhs = Rc::clone(&callback_calls);
     let mut solver = BDF::new();
     let bounds = IvpStateBounds::try_new(vec![None], vec![Some(1.0)]).unwrap();
 
-    let error = solver
+    solver
         .try_set_initial_with_jacobian_source_and_state_bounds(
             Box::new(move |_, y| {
+                assert!(y[0] <= 1.0, "RHS callback must stay inside the upper bound");
                 callback_calls_rhs.set(callback_calls_rhs.get() + 1);
                 DVector::from_element(1, y[0])
             }),
@@ -600,16 +601,11 @@ fn bdf_hard_bounds_reject_finite_difference_probe_before_rhs_callback() {
             Some(0.01),
             &bounds,
         )
-        .expect_err("forward-difference probe crosses the upper bound");
-
-    let BdfConfigurationError::StateBoundViolation(violation) = error else {
-        panic!("expected typed finite-difference bound failure, got {error:?}");
-    };
-    assert!(violation.value() > 1.0);
+        .expect("finite-difference probe should be reversed into the feasible region");
     assert_eq!(
         callback_calls.get(),
-        1,
-        "only the valid initial RHS may run"
+        2,
+        "initial RHS and one inward finite-difference probe should run"
     );
 }
 

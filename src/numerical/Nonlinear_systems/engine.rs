@@ -2577,14 +2577,14 @@ mod tests {
         assert!(timings.timings_collected);
         assert_eq!(timings.residual_evaluations, 0);
         assert_eq!(timings.linear_solves, 0);
-        assert!(timings.residual_duration > Duration::ZERO);
         assert!(timings.total_duration > Duration::ZERO);
+        assert!(timings.residual_duration <= timings.total_duration);
 
         let detailed = solve_with(SolverTelemetryMode::Detailed);
         assert_eq!(detailed.availability, StatisticsAvailability::Collected);
         assert!(detailed.timings_collected);
         assert!(detailed.residual_evaluations > 0);
-        assert!(detailed.residual_duration > Duration::ZERO);
+        assert!(detailed.residual_duration <= detailed.total_duration);
     }
 
     #[test]

@@ -486,6 +486,17 @@ impl Lsode2NativeStepEngine {
         }
     }
 
+    pub(crate) fn retry_after_state_bound_violation(
+        &mut self,
+        step_size: f64,
+    ) -> Result<(), IvpBackendError> {
+        match self {
+            Self::Dense(engine) => engine.retry_after_state_bound_violation(step_size),
+            Self::Sparse(engine) => engine.retry_after_state_bound_violation(step_size),
+            Self::Banded(engine) => engine.retry_after_state_bound_violation(step_size),
+        }
+    }
+
     pub fn current_solution(&self) -> Vec<f64> {
         match self {
             Self::Dense(engine) => engine.current_solution(),
@@ -1306,10 +1317,21 @@ where
             self.driver
                 .cycle_mut()
                 .state_mut()
-                .set_step_size(remaining)
+                .set_step_size_rescaled(remaining)
                 .map_err(map_runtime_state_error)?;
         }
         Ok(())
+    }
+
+    fn retry_after_state_bound_violation(&mut self, step_size: f64) -> Result<(), IvpBackendError> {
+        self.driver
+            .reject_after_nonlinear_failure()
+            .map_err(map_nonlinear_driver_error)?;
+        self.driver
+            .cycle_mut()
+            .state_mut()
+            .set_step_size_rescaled(step_size)
+            .map_err(map_runtime_state_error)
     }
 
     fn switch_method(

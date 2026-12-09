@@ -2300,7 +2300,9 @@ impl ODEsolver {
             return Ok(());
         }
 
-        let (success, error) = self.Solver_instance._step_impl();
+        let (success, error) = self
+            .Solver_instance
+            .step_impl_with_boundary_event_retry(self.events.is_some());
         if let Some(error_message) = error {
             self.message = Some(format!("{error_message:?}"));
         } else {
@@ -3323,7 +3325,7 @@ mod tests {
     }
 
     #[test]
-    fn high_level_native_bdf_bounds_keep_fd_probe_failure_typed() {
+    fn high_level_native_bdf_fd_probe_stays_inside_bound_then_rejects_trial_typed() {
         let callback_calls = Arc::new(AtomicUsize::new(0));
         let callback_counter = Arc::clone(&callback_calls);
         let options = BdfSolverOptions::for_bdf(
@@ -3343,6 +3345,7 @@ mod tests {
         let mut solver = ODEsolver::new_with_options(options);
         solver.set_native_ode_callbacks(
             move |_t, y| {
+                assert!(y[0] <= 1.0, "BDF callback must stay inside the upper bound");
                 callback_counter.fetch_add(1, Ordering::SeqCst);
                 DVector::from_element(1, y[0])
             },
@@ -3356,12 +3359,12 @@ mod tests {
 
         let error = solver
             .try_solve()
-            .expect_err("FD probe is outside the upper limit");
+            .expect_err("the increasing physical trial exceeds the upper limit");
         assert!(matches!(
             error,
-            BdfSolveError::Configuration(BdfConfigurationError::StateBoundViolation(_))
+            BdfSolveError::Step(BdfStepError::StateBoundViolation(_))
         ));
-        assert_eq!(callback_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(callback_calls.load(Ordering::SeqCst), 2);
     }
 
     #[test]

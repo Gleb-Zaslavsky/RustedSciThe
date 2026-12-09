@@ -1136,8 +1136,18 @@ fn finite_difference_jacobian_rhs(
     let mut y_pert = y.clone();
     for col in 0..n {
         y_pert[col] = y[col] + h[col];
-        if let Some(violation) = bounds.and_then(|bounds| bounds.violation(t, y_pert.as_slice())) {
-            return Err(BdfRhsOutputError::StateBoundViolation(violation));
+        if bounds
+            .and_then(|bounds| bounds.violation(t, y_pert.as_slice()))
+            .is_some()
+        {
+            y_pert[col] = y[col] - h[col];
+            if let Some(opposite_violation) =
+                bounds.and_then(|bounds| bounds.violation(t, y_pert.as_slice()))
+            {
+                return Err(BdfRhsOutputError::StateBoundViolation(opposite_violation));
+            }
+            h[col] = -h[col];
+            y_scale[col] = -y_scale[col];
         }
         let f1 = fun(t, &y_pert);
         y_pert[col] = y[col];
@@ -1165,33 +1175,32 @@ fn finite_difference_jacobian_rhs(
             let increased_h = (y[col] + increased_factor * y_scale[col]) - y[col];
             if increased_h.is_finite() && increased_h != 0.0 {
                 y_pert[col] = y[col] + increased_h;
-                if let Some(violation) =
-                    bounds.and_then(|bounds| bounds.violation(t, y_pert.as_slice()))
-                {
-                    return Err(BdfRhsOutputError::StateBoundViolation(violation));
-                }
-                let f_retry = fun(t, &y_pert);
-                y_pert[col] = y[col];
-                rhs_evaluations += 1;
-                validate_rhs_output(&f_retry, n)?;
-                let mut retry_max_row = 0;
-                for row in 1..n {
-                    if (f_retry[row] - f0[row]).abs()
-                        > (f_retry[retry_max_row] - f0[retry_max_row]).abs()
-                    {
-                        retry_max_row = row;
+                if bounds.is_none_or(|bounds| bounds.violation(t, y_pert.as_slice()).is_none()) {
+                    let f_retry = fun(t, &y_pert);
+                    y_pert[col] = y[col];
+                    rhs_evaluations += 1;
+                    validate_rhs_output(&f_retry, n)?;
+                    let mut retry_max_row = 0;
+                    for row in 1..n {
+                        if (f_retry[row] - f0[row]).abs()
+                            > (f_retry[retry_max_row] - f0[retry_max_row]).abs()
+                        {
+                            retry_max_row = row;
+                        }
                     }
-                }
-                let retry_diff = (f_retry[retry_max_row] - f0[retry_max_row]).abs();
-                let retry_scale = f_retry[retry_max_row].abs().max(f0[retry_max_row].abs());
-                if max_diff[col] * retry_scale < retry_diff * diff_scale[col] {
-                    factor[col] = increased_factor;
-                    h[col] = increased_h;
-                    max_diff[col] = retry_diff;
-                    diff_scale[col] = retry_scale;
-                    for row in 0..n {
-                        jac[(row, col)] = f_retry[row] - f0[row];
+                    let retry_diff = (f_retry[retry_max_row] - f0[retry_max_row]).abs();
+                    let retry_scale = f_retry[retry_max_row].abs().max(f0[retry_max_row].abs());
+                    if max_diff[col] * retry_scale < retry_diff * diff_scale[col] {
+                        factor[col] = increased_factor;
+                        h[col] = increased_h;
+                        max_diff[col] = retry_diff;
+                        diff_scale[col] = retry_scale;
+                        for row in 0..n {
+                            jac[(row, col)] = f_retry[row] - f0[row];
+                        }
                     }
+                } else {
+                    y_pert[col] = y[col];
                 }
             }
         }
@@ -2396,6 +2405,13 @@ impl BDF {
     /// h_new = h * clamp(factor, MIN_FACTOR, MAX_FACTOR)
     /// ```
     pub fn _step_impl(&mut self) -> (bool, Option<BdfStepError>) {
+        self.step_impl_with_boundary_event_retry(false)
+    }
+
+    pub(crate) fn step_impl_with_boundary_event_retry(
+        &mut self,
+        boundary_event_retry: bool,
+    ) -> (bool, Option<BdfStepError>) {
         let t = self.t;
         if !t.is_finite() || !self.h_abs.is_finite() || self.h_abs <= 0.0 {
             return (false, Some(BdfStepError::InvalidStepSize));
@@ -2503,6 +2519,23 @@ impl BDF {
                 .as_ref()
                 .and_then(|bounds| bounds.violation(t_new, y_predict.as_slice()))
             {
+                if boundary_event_retry
+                    && let Some(hit_time) =
+                        violation.estimate_linear_boundary_hit_time(t, self.y.as_slice())
+                {
+                    let hit_h = (hit_time - t).abs();
+                    let factor = hit_h / h_abs;
+                    if factor.is_finite() && factor > 0.0 && factor < 1.0 {
+                        h_abs = hit_h;
+                        change_D(&mut D, order, factor);
+                        self.n_equal_steps = 0;
+                        linear_factorization = None;
+                        if self.collect_operation_counters {
+                            self.rejected_step_attempts += 1;
+                        }
+                        continue;
+                    }
+                }
                 return (false, Some(BdfStepError::StateBoundViolation(violation)));
             }
             fill_tolerance_scale(&mut scale, &self.rtol, &self.atol, &y_predict);
@@ -2576,6 +2609,26 @@ impl BDF {
                     self.state_bounds.as_ref(),
                 ) {
                     Ok(result) => result,
+                    Err(BdfStepError::StateBoundViolation(violation)) if boundary_event_retry => {
+                        let Some(hit_time) =
+                            violation.estimate_linear_boundary_hit_time(t, self.y.as_slice())
+                        else {
+                            return (false, Some(BdfStepError::StateBoundViolation(violation)));
+                        };
+                        let hit_h = (hit_time - t).abs();
+                        let factor = hit_h / h_abs;
+                        if !factor.is_finite() || factor <= 0.0 || factor >= 1.0 {
+                            return (false, Some(BdfStepError::StateBoundViolation(violation)));
+                        }
+                        h_abs = hit_h;
+                        change_D(&mut D, order, factor);
+                        self.n_equal_steps = 0;
+                        linear_factorization = None;
+                        if self.collect_operation_counters {
+                            self.rejected_step_attempts += 1;
+                        }
+                        continue;
+                    }
                     Err(error) => return (false, Some(error)),
                 };
                 if self.collect_operation_counters {

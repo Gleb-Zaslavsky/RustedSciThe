@@ -227,6 +227,19 @@ impl Lsode2RuntimeState {
         Ok(())
     }
 
+    pub(crate) fn set_step_size_rescaled(
+        &mut self,
+        h_new: f64,
+    ) -> Result<(), Lsode2RuntimeStateError> {
+        if !h_new.is_finite() || h_new == 0.0 {
+            return Err(Lsode2RuntimeStateError::InvalidStepSize(h_new));
+        }
+        self.rescale_nordsieck_after_accept_transition(self.h, h_new, self.order, self.order)?;
+        self.h = h_new;
+        self.last_accepted_dense_step = None;
+        Ok(())
+    }
+
     /// Evaluate the last accepted direct-corrector Nordsieck polynomial at a
     /// point in its accepted time interval, writing into caller-owned storage.
     pub fn interpolate_last_accepted_step_into(
@@ -802,6 +815,22 @@ mod tests {
 
         assert_eq!(y_pred, &[10.0]);
         assert_eq!(state.predicted_nordsieck().col(1).unwrap(), &[20.0]);
+    }
+
+    #[test]
+    fn explicit_step_resize_rescales_nordsieck_history() {
+        let mut state =
+            Lsode2RuntimeState::new(0.0, &[1.0], 0.1, 3, Lsode2StepControlConfig::default())
+                .unwrap();
+        state.set_order(2).unwrap();
+        state.nordsieck_mut().set_col(1, &[0.2]).unwrap();
+        state.nordsieck_mut().set_col(2, &[0.03]).unwrap();
+
+        state.set_step_size_rescaled(0.05).unwrap();
+
+        assert_eq!(state.h(), 0.05);
+        assert_eq!(state.nordsieck().col(1).unwrap(), &[0.1]);
+        assert_eq!(state.nordsieck().col(2).unwrap(), &[0.0075]);
     }
 
     #[test]

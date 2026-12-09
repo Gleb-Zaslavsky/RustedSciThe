@@ -567,7 +567,14 @@ impl<'a> SymbolicCallbackSession<'a> {
                     h = eps;
                 }
                 probe_state[column] = state[column] + h;
-                self.validate_state_bounds(t, &probe_state)?;
+                if let Err(bound_error) = self.validate_state_bounds(t, &probe_state) {
+                    probe_state[column] = state[column] - h;
+                    if let Err(opposite_error) = self.validate_state_bounds(t, &probe_state) {
+                        return Err(opposite_error);
+                    }
+                    let _ = bound_error;
+                    h = -h;
+                }
                 self.evaluate_residual(t, &probe_state, &mut perturbed)?;
                 self.telemetry.record_finite_difference_probe();
                 probe_state[column] = state[column];

@@ -299,12 +299,21 @@ fn lsode2_rising_temperature_second_order_switches_bdf_to_adams() {
         algo.executed_family
     );
 
-    let (_t, y) = solver.get_result();
+    let (times, y) = solver.get_result();
+    let last_t = times[times.len() - 1];
+    let intervals = 20_000usize;
+    let h = last_t / intervals as f64;
+    let rate = |t: f64| 1.0e7 * (-8.0e4 / (8.314 * (300.0 + t))).exp();
+    let mut integrated_rate = rate(0.0) + rate(last_t);
+    for i in 1..intervals {
+        integrated_rate += if i % 2 == 0 { 2.0 } else { 4.0 } * rate(i as f64 * h);
+    }
+    let expected = 1.0 / (1.0 + integrated_rate * h / 3.0);
     let last = y[(y.nrows() - 1, 0)];
-    let prev = y[(y.nrows() - 2, 0)];
     assert!(
-        (last - prev).abs() < 1e-4,
-        "final value should be near-constant"
+        (last - expected).abs() < 5.0e-5,
+        "second-order reaction should match the independent scalar solution: t={last_t:.6}, actual={last:.8e}, expected={expected:.8e}, error={:.3e}",
+        (last - expected).abs()
     );
     let duration = start.elapsed();
     println!("test duration: {:?}", duration.as_millis());

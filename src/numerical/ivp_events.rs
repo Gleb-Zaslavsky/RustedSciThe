@@ -420,28 +420,37 @@ impl IvpEventMonitor {
             let (_, direction, terminal) = self.prepared.event(index).expect("index in range");
             let left_value = self.previous_values[index];
             let right_value = self.endpoint_values[index];
-            if !ivp_event_crossed(direction, left_value, right_value) {
+            let endpoint_roundoff_root =
+                ivp_event_endpoint_roundoff_root(direction, left_value, right_value);
+            if !ivp_event_crossed(direction, left_value, right_value) && !endpoint_roundoff_root {
                 continue;
             }
             let left_time = self.previous_time;
-            let root_time = localize_bracketed_ivp_event(
-                left_time,
-                endpoint_time,
-                left_value,
-                right_value,
-                self.options.time_tolerance,
-                self.options.max_localization_iterations,
-                |time| {
-                    interpolate(time, &mut self.state_scratch)
-                        .map_err(|error| IvpEventRootEvaluationError::Interpolation(error))?;
-                    self.prepared
-                        .evaluate_one(index, time, &self.state_scratch, &self.parameters)
-                        .map_err(IvpEventRootEvaluationError::Event)
-                },
-            )
-            .map_err(IvpEventScanError::Localization)?;
-            interpolate(root_time, &mut self.state_scratch)
-                .map_err(IvpEventScanError::Interpolation)?;
+            let root_time = if endpoint_roundoff_root {
+                interpolate(endpoint_time, &mut self.state_scratch)
+                    .map_err(IvpEventScanError::Interpolation)?;
+                endpoint_time
+            } else {
+                let root_time = localize_bracketed_ivp_event(
+                    left_time,
+                    endpoint_time,
+                    left_value,
+                    right_value,
+                    self.options.time_tolerance,
+                    self.options.max_localization_iterations,
+                    |time| {
+                        interpolate(time, &mut self.state_scratch)
+                            .map_err(IvpEventRootEvaluationError::Interpolation)?;
+                        self.prepared
+                            .evaluate_one(index, time, &self.state_scratch, &self.parameters)
+                            .map_err(IvpEventRootEvaluationError::Event)
+                    },
+                )
+                .map_err(IvpEventScanError::Localization)?;
+                interpolate(root_time, &mut self.state_scratch)
+                    .map_err(IvpEventScanError::Interpolation)?;
+                root_time
+            };
             let id = self
                 .prepared
                 .event(index)
@@ -876,6 +885,18 @@ pub fn ivp_event_crossed(direction: IvpEventDirection, before: f64, after: f64) 
     }
 }
 
+fn ivp_event_endpoint_roundoff_root(direction: IvpEventDirection, before: f64, after: f64) -> bool {
+    if !before.is_finite() || !after.is_finite() || before == 0.0 {
+        return false;
+    }
+    let directed_approach = match direction {
+        IvpEventDirection::Rising => before < 0.0 && after <= 0.0,
+        IvpEventDirection::Falling => before > 0.0 && after >= 0.0,
+        IvpEventDirection::Either => true,
+    };
+    directed_approach && after.abs() <= 32.0 * f64::EPSILON * before.abs()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -981,6 +1002,36 @@ mod tests {
         assert!(ivp_event_crossed(IvpEventDirection::Either, -1.0, 1.0));
         assert!(!ivp_event_crossed(IvpEventDirection::Rising, 0.0, 1.0));
         assert!(!ivp_event_crossed(IvpEventDirection::Falling, 0.0, -1.0));
+    }
+
+    #[test]
+    fn endpoint_with_roundoff_level_event_value_is_reported_without_state_adjustment() {
+        let definitions = vec![IvpEventDefinition::new(
+            "upper",
+            Expr::parse_expression("y-1"),
+            IvpEventDirection::Rising,
+            true,
+        )];
+        let prepared = PreparedIvpEvents::prepare(definitions, "t", &["y".into()], &[]).unwrap();
+        let options = IvpEventOptions::try_new(1e-10, 64, 4).unwrap();
+        let mut monitor = IvpEventMonitor::new(prepared, options, &[], 1).unwrap();
+        monitor.initialize(0.0, &[0.0]).unwrap();
+        let endpoint_state = [1.0 - f64::EPSILON];
+        let mut interpolation_calls = 0;
+
+        assert!(
+            monitor
+                .scan_accepted_segment(0.5, &endpoint_state, |time, output| {
+                    interpolation_calls += 1;
+                    output[0] = 2.0 * time;
+                    Ok::<_, std::convert::Infallible>(())
+                })
+                .unwrap()
+        );
+        assert_eq!(interpolation_calls, 1);
+        let occurrence = monitor.terminal_occurrence().unwrap();
+        assert_eq!(occurrence.time, 0.5);
+        assert_eq!(occurrence.state, [1.0]);
     }
 
     #[test]
