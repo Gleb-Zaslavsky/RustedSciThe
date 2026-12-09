@@ -273,6 +273,293 @@ fn terminal_event_segments_reuse_prepared_callbacks_across_all_stiff_routes() {
 }
 
 #[test]
+fn independent_cancellable_rebind_attempts_keep_events_and_bounds_across_all_routes() {
+    use crate::numerical::BE::BeSolverOptions;
+    use crate::numerical::Radau::api::{RadauConfig, RadauProblem};
+    use crate::numerical::ivp_events::{IvpEventDefinition, IvpEventDirection, IvpEventOptions};
+
+    let rhs = vec![Expr::parse_expression("rate")];
+    let states = vec!["y".to_string()];
+    let rate_names = vec!["rate".to_string()];
+    let seed = DVector::from_element(1, 0.1);
+    let seed_rate = DVector::from_element(1, 0.2);
+    let bdf = BdfSolverOptions::for_bdf(
+        rhs.clone(),
+        states.clone(),
+        "t".into(),
+        0.0,
+        seed.clone(),
+        1.0,
+        0.05,
+        1e-8,
+        1e-10,
+        None,
+        false,
+        Some(0.02),
+    )
+    .with_equation_parameters(rate_names.clone())
+    .with_equation_parameter_values(seed_rate.clone());
+    let be = BeSolverOptions::new(
+        rhs.clone(),
+        states.clone(),
+        "t".into(),
+        1e-10,
+        20,
+        Some(0.02),
+        0.0,
+        1.0,
+        seed.clone(),
+    );
+    let radau = RadauProblem::new(rhs.clone(), states.clone(), "t")
+        .with_parameter_names(rate_names.clone());
+    let mut lsode2 = Lsode2ProblemConfig::new(
+        rhs,
+        states,
+        "t".into(),
+        0.0,
+        seed.clone(),
+        1.0,
+        0.02,
+        1e-8,
+        1e-10,
+    )
+    .with_equation_parameters(rate_names)
+    .with_equation_parameter_values(seed_rate.clone());
+    lsode2.first_step = Some(0.02);
+
+    let requests = vec![
+        StiffSolverRequest::Bdf { options: bdf },
+        StiffSolverRequest::BackwardEuler {
+            options: be,
+            equation_parameters: vec!["rate".into()],
+            parameter_values: seed_rate.as_slice().to_vec(),
+        },
+        StiffSolverRequest::Radau {
+            problem: radau,
+            config: RadauConfig {
+                t_bound: 1.0,
+                first_step: Some(0.02),
+                max_step: 0.02,
+                ..RadauConfig::default()
+            },
+            initial_state: seed.as_slice().to_vec(),
+            parameters: seed_rate.as_slice().to_vec(),
+        },
+        StiffSolverRequest::Lsode2 {
+            config: lsode2,
+            logging_level: None,
+        },
+    ];
+    let bounds = IvpStateBounds::try_new(vec![Some(0.0)], vec![Some(1.0)]).unwrap();
+    let event_options = IvpEventOptions::try_new(1e-9, 64, 4).unwrap();
+    let cancellation_polls = [4, 5, 6, 5];
+
+    for (request, cancellation_poll) in requests.into_iter().zip(cancellation_polls) {
+        let mut prepared = request
+            .prepare_with_state_bounds(None, bounds.clone())
+            .unwrap();
+        let kind = prepared.kind();
+        prepared
+            .try_set_events(
+                vec![IvpEventDefinition::new(
+                    "quarter",
+                    Expr::parse_expression("y-0.25"),
+                    IvpEventDirection::Rising,
+                    false,
+                )],
+                event_options,
+            )
+            .unwrap_or_else(|error| panic!("{kind:?} event setup failed: {error}"));
+
+        let cancelled_before_start = CancellationToken::new();
+        cancelled_before_start.cancel();
+        let before_start = prepared
+            .try_solve_with_parameter_values_in_interval_and_events_and_cancellation_report(
+                0.0,
+                DVector::from_vec(vec![f64::NAN]),
+                1.0,
+                DVector::zeros(0),
+                Some(cancelled_before_start),
+            );
+        assert_eq!(
+            before_start.report.cancellation_at_return,
+            StiffCancellationDisposition::CancelledBeforeStart,
+            "{kind:?}"
+        );
+        assert!(matches!(
+            before_start.report.result,
+            Err(StiffAttemptError::Cancelled(
+                StiffCancellationError::BeforeStart { .. }
+            ))
+        ));
+        assert!(before_start.report.telemetry.is_none(), "{kind:?}");
+        assert!(before_start.report.partial_trajectory.is_none(), "{kind:?}");
+        assert_eq!(before_start.event_occurrences, Some(Vec::new()), "{kind:?}");
+
+        let attempt_a = prepared
+            .try_solve_with_parameter_values_in_interval_and_events_and_cancellation_report(
+                0.0,
+                DVector::from_element(1, 0.1),
+                1.0,
+                DVector::from_element(1, 0.2),
+                None,
+            );
+        let attempt_a_id = attempt_a.report.solve_id;
+        assert!(
+            attempt_a.report.result.is_ok(),
+            "{kind:?}: {:?}",
+            attempt_a.report.result
+        );
+        assert_eq!(
+            attempt_a.termination,
+            Some(StiffAttemptTermination::TimeBoundReached),
+            "{kind:?}"
+        );
+        assert_eq!(
+            attempt_a.event_occurrences.as_ref().unwrap().len(),
+            1,
+            "{kind:?}"
+        );
+        assert!(attempt_a.report.telemetry.is_some(), "{kind:?}");
+        if kind == StiffSolverKind::Lsode2 {
+            let delta = attempt_a
+                .lsode2_delta
+                .as_ref()
+                .expect("LSODE2 attempt report should expose per-call telemetry delta");
+            assert_eq!(delta.scope, StiffTelemetryScope::AttemptAndPreparation);
+            assert!(delta.native_solve_calls >= 1);
+        } else {
+            assert!(attempt_a.lsode2_delta.is_none(), "{kind:?}");
+        }
+
+        let attempt_b = prepared
+            .try_solve_with_parameter_values_in_interval_and_events_and_cancellation_report(
+                0.0,
+                DVector::from_element(1, 0.9),
+                1.0,
+                DVector::from_element(1, 1.0),
+                None,
+            );
+        assert_ne!(attempt_b.report.solve_id, attempt_a_id, "{kind:?}");
+        assert!(attempt_b.report.result.is_err(), "{kind:?}");
+        assert_eq!(attempt_b.termination, None, "{kind:?}");
+        assert!(
+            attempt_b.event_occurrences.as_ref().unwrap().is_empty(),
+            "{kind:?}"
+        );
+        assert_eq!(
+            attempt_b
+                .report
+                .telemetry
+                .as_ref()
+                .map(|telemetry| telemetry.solve_id),
+            Some(attempt_b.report.solve_id),
+            "{kind:?} failure telemetry must be scoped to this attempt"
+        );
+        let failed_partial = attempt_b
+            .report
+            .partial_trajectory
+            .as_ref()
+            .unwrap_or_else(|| {
+                panic!(
+                    "{kind:?} bounds failure should expose a diagnostic partial trajectory: {:?}",
+                    attempt_b.report.result
+                )
+            });
+        assert_eq!(
+            failed_partial.solve_id, attempt_b.report.solve_id,
+            "{kind:?}"
+        );
+
+        let attempt_c = prepared
+            .try_solve_with_parameter_values_in_interval_and_events_and_cancellation_report(
+                0.0,
+                DVector::from_element(1, 0.2),
+                1.0,
+                DVector::from_element(1, 0.1),
+                None,
+            );
+        assert_ne!(
+            attempt_c.report.solve_id, attempt_b.report.solve_id,
+            "{kind:?}"
+        );
+        assert!(
+            attempt_c.report.result.is_ok(),
+            "{kind:?}: {:?}",
+            attempt_c.report.result
+        );
+        assert_eq!(
+            attempt_c.event_occurrences.as_ref().unwrap().len(),
+            1,
+            "{kind:?} stale or missing event history"
+        );
+
+        let token = CancellationToken::new();
+        token.cancel_on_nth_poll_for_test(cancellation_poll);
+        let cancelled_during = prepared
+            .try_solve_with_parameter_values_in_interval_and_events_and_cancellation_report(
+                0.0,
+                DVector::from_element(1, 0.1),
+                1.0,
+                DVector::from_element(1, 0.05),
+                Some(token),
+            );
+        assert!(
+            matches!(
+                cancelled_during.report.result,
+                Err(StiffAttemptError::Cancelled(_))
+            ),
+            "{kind:?}: {:?}",
+            cancelled_during.report.result
+        );
+        assert_eq!(
+            cancelled_during.report.cancellation_at_return,
+            StiffCancellationDisposition::ObservedBySolver,
+            "{kind:?}"
+        );
+        assert!(
+            cancelled_during
+                .event_occurrences
+                .as_ref()
+                .is_some_and(Vec::is_empty),
+            "{kind:?} event occurrences leaked from an earlier attempt"
+        );
+        let partial = cancelled_during
+            .report
+            .partial_trajectory
+            .as_ref()
+            .expect("in-flight cancellation should expose diagnostic-only progress");
+        assert_eq!(
+            partial.solve_id, cancelled_during.report.solve_id,
+            "{kind:?}"
+        );
+
+        let retry = prepared
+            .try_solve_with_parameter_values_in_interval_and_events_and_cancellation_report(
+                0.0,
+                DVector::from_element(1, 0.2),
+                1.0,
+                DVector::from_element(1, 0.1),
+                None,
+            );
+        assert!(
+            retry.report.result.is_ok(),
+            "{kind:?}: {:?}",
+            retry.report.result
+        );
+        assert_ne!(
+            retry.report.solve_id, cancelled_during.report.solve_id,
+            "{kind:?}"
+        );
+        assert_eq!(
+            retry.event_occurrences.as_ref().unwrap().len(),
+            1,
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
 fn transactional_segments_publish_only_success_and_retry_from_committed_event_state() {
     use crate::numerical::ivp_events::{IvpEventDefinition, IvpEventDirection, IvpEventOptions};
 

@@ -1,5 +1,24 @@
 # StiffAPI: Full-Fidelity Stiff IVP Facade
 
+## Independent Cancellation-Aware Parameter-Rebind Attempts (implemented, 2026-12-09)
+
+- [x] Add an additive attempt-report API for explicit `(t0, y0, t_bound,
+  parameters)` fresh solves with optional cancellation. The prior continuation
+  endpoint is never used as the new initial state.
+- [x] Preserve prepared callbacks/AOT artifacts, state bounds, event definitions
+  and solver configuration while restarting only native integration state.
+- [x] Reset attempt-local event history before each call; attach the new
+  `solve_id`, typed outcome, cancellation disposition, event occurrences,
+  termination and diagnostic-only failure/cancellation trajectory.
+- [x] Return lifecycle-cumulative LSODE2 telemetry with its scope metadata and
+  additionally expose a per-call native/symbolic telemetry delta. Pre-cancelled
+  attempts return before candidate parameter or state binding and do not reuse
+  prior telemetry or partial output.
+- [x] Exercise success -> bounds failure -> success, pre-start cancellation,
+  in-flight cancellation -> retry, event isolation and solve-id provenance on
+  BDF, Radau, Backward Euler and native LSODE2. Python is intentionally outside
+  this KiThe request.
+
 ## Bounded Post-Solve Native Dense History (implemented, 2026-12-09)
 
 - [x] Forward an explicit byte-budgeted history policy for BDF and native

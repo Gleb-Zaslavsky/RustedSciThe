@@ -92,6 +92,9 @@ impl Lsode2NativeTerminationKind {
 pub struct Lsode2NativeIntegrationOutcome {
     pub summary: Option<Lsode2NativeIntegrationSummary>,
     pub cancelled_state: Option<Lsode2NativePartialState>,
+    /// Accepted progress retained when a bound/event diagnostic terminates a
+    /// native attempt. It is not a successful trajectory.
+    pub failed_state: Option<Lsode2NativePartialState>,
     pub state_bound_violation: Option<IvpStateBoundViolation>,
     pub event_error: Option<Lsode2NativeEventError>,
     pub statistics: Lsode2NativeStatistics,
@@ -306,6 +309,7 @@ where
                 return Ok(Lsode2NativeIntegrationOutcome {
                     summary: None,
                     cancelled_state: None,
+                    failed_state: None,
                     state_bound_violation: None,
                     event_error: None,
                     statistics: Lsode2NativeStatistics::default(),
@@ -319,6 +323,17 @@ where
                     return Ok(Lsode2NativeIntegrationOutcome {
                         summary: None,
                         cancelled_state: None,
+                        failed_state: Some(Lsode2NativePartialState {
+                            final_t: config.t0,
+                            final_h: 0.0,
+                            final_y: config.y0.as_slice().to_vec(),
+                            accepted_t_history: vec![config.t0],
+                            accepted_y_history: vec![config.y0.as_slice().to_vec()],
+                            attempted_steps: 0,
+                            accepted_steps: 0,
+                            rejected_steps: 0,
+                            total_iterations: 0,
+                        }),
                         state_bound_violation: Some(violation),
                         event_error: None,
                         statistics: Lsode2NativeStatistics::default(),
@@ -342,6 +357,17 @@ where
         return Ok(Lsode2NativeIntegrationOutcome {
             summary: None,
             cancelled_state: None,
+            failed_state: Some(Lsode2NativePartialState {
+                final_t: config.t0,
+                final_h: engine.state_snapshot().h,
+                final_y: engine.current_solution(),
+                accepted_t_history: vec![config.t0],
+                accepted_y_history: vec![engine.current_solution()],
+                attempted_steps: 0,
+                accepted_steps: 0,
+                rejected_steps: 0,
+                total_iterations: 0,
+            }),
             state_bound_violation: Some(violation),
             event_error: None,
             statistics: engine.statistics().clone(),
@@ -367,6 +393,17 @@ where
         return Ok(Lsode2NativeIntegrationOutcome {
             summary: None,
             cancelled_state: None,
+            failed_state: Some(Lsode2NativePartialState {
+                final_t: initial_state.t,
+                final_h: initial_state.h,
+                final_y: initial_y.clone(),
+                accepted_t_history: vec![initial_state.t],
+                accepted_y_history: vec![initial_y],
+                attempted_steps: 0,
+                accepted_steps: 0,
+                rejected_steps: 0,
+                total_iterations: 0,
+            }),
             state_bound_violation: None,
             event_error: Some(Lsode2NativeEventError::Evaluation(error)),
             statistics: engine.statistics().clone(),
@@ -444,6 +481,20 @@ where
             return Ok(Lsode2NativeIntegrationOutcome {
                 summary: None,
                 cancelled_state: None,
+                failed_state: Some(Lsode2NativePartialState {
+                    final_t: *accepted_t_history.last().unwrap_or(&config.t0),
+                    final_h: engine.state_snapshot().h,
+                    final_y: accepted_y_history
+                        .last()
+                        .cloned()
+                        .unwrap_or_else(|| config.y0.as_slice().to_vec()),
+                    accepted_t_history: std::mem::take(&mut accepted_t_history),
+                    accepted_y_history: std::mem::take(&mut accepted_y_history),
+                    attempted_steps,
+                    accepted_steps,
+                    rejected_steps,
+                    total_iterations,
+                }),
                 state_bound_violation: Some(violation),
                 event_error: None,
                 statistics: engine.statistics().clone(),
@@ -516,6 +567,20 @@ where
                         return Ok(Lsode2NativeIntegrationOutcome {
                             summary: None,
                             cancelled_state: None,
+                            failed_state: Some(Lsode2NativePartialState {
+                                final_t: *accepted_t_history.last().unwrap_or(&config.t0),
+                                final_h: engine.state_snapshot().h,
+                                final_y: accepted_y_history
+                                    .last()
+                                    .cloned()
+                                    .unwrap_or_else(|| config.y0.as_slice().to_vec()),
+                                accepted_t_history: std::mem::take(&mut accepted_t_history),
+                                accepted_y_history: std::mem::take(&mut accepted_y_history),
+                                attempted_steps,
+                                accepted_steps,
+                                rejected_steps,
+                                total_iterations,
+                            }),
                             state_bound_violation: None,
                             event_error: Some(Lsode2NativeEventError::Scan(error)),
                             statistics: engine.statistics().clone(),
@@ -606,6 +671,7 @@ where
         return Ok(Lsode2NativeIntegrationOutcome {
             summary: None,
             cancelled_state: Some(cancelled_state),
+            failed_state: None,
             state_bound_violation: None,
             event_error: None,
             statistics: engine.statistics().clone(),
@@ -671,6 +737,7 @@ where
     Ok(Lsode2NativeIntegrationOutcome {
         summary,
         cancelled_state: None,
+        failed_state: None,
         state_bound_violation: None,
         event_error: None,
         statistics: engine.statistics().clone(),

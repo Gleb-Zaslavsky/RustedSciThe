@@ -191,7 +191,7 @@ entry points.
 |:--|:--|:--|
 | IVP: **LSODE2** | LSODE/LSODA-inspired Adams/BDF families; explicit family selection or automatic switching; Dense, Sparse, Banded | [Lambdify guide](examples/lsode2_lambdify_guide.rs) |
 | IVP: **Radau** | SciPy-inspired fifth-order Radau IIA; adaptive integration; Dense, Sparse, Banded | [Public API guide](examples/radau_public_api_guide.rs) |
-| IVP: **BDF** | SciPy-inspired variable-order BDF/NDF with adaptive step control; deliberately Dense | [Time-segment parameter update](examples/bdf_time_segment_parameter_update_guide.rs) |
+| IVP: **BDF** | SciPy-inspired variable-order BDF/NDF with adaptive step control; deliberately Dense | [Time-segment update](examples/bdf_time_segment_parameter_update_guide.rs), [independent attempts with bounds/events](examples/stiff_api_independent_attempts.rs) |
 | IVP: **Backward Euler** | First-order implicit method with dense Newton solves; explicit fixed-step use for small/medium systems | [Native callbacks](examples/be_native_callbacks_guide.rs) |
 | IVP: **non-stiff methods** | Explicit methods including RK45 and Dormand-Prince | [Universal ODE example](examples/universal_ode_example.rs) |
 | BVP: **Damped / Frozen Newton** | Nonlinear boundary-value systems with damping or modified-Newton strategies and configurable linear algebra | [BVP backend guide](examples/bvp_backends_guide.rs) |
@@ -304,6 +304,11 @@ Examples: [LSODE2 AOT parameter rebinding across fresh solves](examples/lsode2_p
 [BDF AOT](examples/bdf_aot_guide.rs),
 [BVP_sci AOT](examples/bvp_sci_aot_guide.rs), and
 [nonlinear AOT lifecycle](examples/nonlinear_aot_lifecycle_guide.rs).
+
+StiffAPI lifecycle examples now also cover [independent parameter-rebound
+attempts with bounds, events and cancellation reports](examples/stiff_api_independent_attempts.rs),
+[transactional event-driven segments](examples/stiff_api_transactional_segments.rs),
+and [native sampling plus explicit trajectory normalization](examples/stiff_api_resampling.rs).
 
 ## Task Documents and CLI
 

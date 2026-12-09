@@ -613,6 +613,18 @@ pub struct StiffEventSolveAttemptReport {
     pub event_occurrences: Option<Vec<IvpEventOccurrence>>,
 }
 
+/// Cancellation-aware independent parameter-rebind attempt, including
+/// attempt-local events and an LSODE2 counter delta when that route is used.
+/// The nested LSODE2 snapshot remains lifecycle-cumulative and is labeled as
+/// such; consumers should use `lsode2_delta` for this individual attempt.
+#[derive(Debug)]
+pub struct StiffEventSolveAttemptReportWithTelemetryDelta {
+    pub report: StiffSolveAttemptReport,
+    pub termination: Option<StiffAttemptTermination>,
+    pub event_occurrences: Option<Vec<IvpEventOccurrence>>,
+    pub lsode2_delta: Option<StiffLsode2AttemptTelemetryDelta>,
+}
+
 /// Shared successful stop reason for event-aware and transactional IVP reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StiffAttemptTermination {
@@ -1671,6 +1683,117 @@ impl PreparedStiffSolver {
         }
     }
 
+    /// Run one independent parameter-rebound solve with optional cooperative
+    /// cancellation and an attempt-scoped report. Configured bounds and events
+    /// remain active; the integration state is restarted from the supplied
+    /// `t0` and `y0`, never from a previous endpoint.
+    ///
+    /// The symbolic route and native callback preparation are reused. An
+    /// already-cancelled token is handled before candidate parameters or the
+    /// candidate initial state are applied. Event occurrences are reset for
+    /// this attempt and returned with the same `solve_id` as its report.
+    pub fn try_solve_with_parameter_values_in_interval_and_events_and_cancellation_report(
+        &mut self,
+        t0: f64,
+        y0: DVector<f64>,
+        t_bound: f64,
+        values: DVector<f64>,
+        cancellation: Option<CancellationToken>,
+    ) -> StiffEventSolveAttemptReportWithTelemetryDelta {
+        match self {
+            Self::Bdf(solver) => solver.reset_event_attempt(),
+            Self::Radau(prepared) => {
+                if let Some(events) = &mut prepared.events {
+                    events.reset_attempt();
+                }
+            }
+            Self::BackwardEuler(solver) => solver.reset_event_attempt(),
+            Self::Lsode2(solver) => solver.reset_event_attempt(),
+        }
+
+        let solve_id = NEXT_STIFF_SOLVE_ID.fetch_add(1, Ordering::Relaxed);
+        let cancelled_before_start = cancellation
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled);
+        let (lsode2_before, lsode2_was_prepared) = if cancelled_before_start {
+            (None, false)
+        } else {
+            match self {
+                Self::Lsode2(solver) => (
+                    Some((solver.native_statistics(), solver.telemetry_snapshot())),
+                    solver.is_prepared(),
+                ),
+                _ => (None, false),
+            }
+        };
+        let (mut report, started) = if cancelled_before_start {
+            (
+                StiffSolveAttemptReport {
+                    solve_id,
+                    result: Err(StiffAttemptError::Cancelled(
+                        StiffCancellationError::BeforeStart {
+                            solver: self.kind(),
+                        },
+                    )),
+                    completed_at: std::time::Instant::now(),
+                    cancellation_at_return: StiffCancellationDisposition::CancelledBeforeStart,
+                    telemetry: None,
+                    partial_trajectory: None,
+                },
+                false,
+            )
+        } else {
+            self.run_transaction_candidate(solve_id, t0, &y0, t_bound, &values, cancellation)
+        };
+        if started && report.telemetry.is_none() {
+            if matches!(self, Self::Lsode2(_))
+                && let Ok(snapshot) = self.telemetry_snapshot()
+            {
+                report.telemetry = Some(StiffAttemptTelemetry {
+                    solve_id,
+                    scope: StiffTelemetryScope::SolverLifecycleCumulative,
+                    snapshot,
+                });
+            }
+        }
+
+        let event_occurrences = self
+            .event_occurrences()
+            .map(|occurrences| occurrences.to_vec());
+        let termination = report.result.is_ok().then(|| {
+            if event_occurrences
+                .as_ref()
+                .is_some_and(|events| events.iter().any(|event| event.terminal))
+            {
+                StiffAttemptTermination::TerminalEvent
+            } else {
+                StiffAttemptTermination::TimeBoundReached
+            }
+        });
+        let lsode2_delta = lsode2_before.and_then(|(native_before, symbolic_before)| {
+            let Self::Lsode2(solver) = self else {
+                return None;
+            };
+            Some(lsode2_attempt_telemetry_delta(
+                native_before,
+                solver.native_statistics(),
+                symbolic_before,
+                solver.telemetry_snapshot(),
+                if lsode2_was_prepared {
+                    StiffTelemetryScope::Attempt
+                } else {
+                    StiffTelemetryScope::AttemptAndPreparation
+                },
+            ))
+        });
+        StiffEventSolveAttemptReportWithTelemetryDelta {
+            report,
+            termination,
+            event_occurrences,
+            lsode2_delta,
+        }
+    }
+
     /// Run one reportable solve and additionally compute LSODE2 telemetry
     /// deltas for this call. The existing report continues to carry the
     /// native cumulative snapshot and its scope. This opt-in wrapper performs
@@ -1830,6 +1953,9 @@ impl PreparedStiffSolver {
         cancellation: Option<CancellationToken>,
     ) -> (StiffSolveAttemptReport, bool) {
         let token_for_report = cancellation.clone();
+        if let Self::Lsode2(solver) = self {
+            solver.clear_last_native_failure_state();
+        }
         let setup: Result<(), StiffSolveError> = match self {
             Self::Bdf(solver) => solver
                 .set_parameter_values(values.clone())
@@ -1858,13 +1984,24 @@ impl PreparedStiffSolver {
             Self::Radau(_) => Ok(()),
         };
         if let Err(error) = setup {
+            let completed_at = std::time::Instant::now();
+            let cancellation_at_return = match token_for_report
+                .as_ref()
+                .and_then(CancellationToken::requested_at)
+            {
+                None => StiffCancellationDisposition::NotRequested,
+                Some(requested_at) if requested_at > completed_at => {
+                    StiffCancellationDisposition::CompletedBeforeRequest
+                }
+                Some(_) => StiffCancellationDisposition::RequestedButNotObserved,
+            };
             let result = Err(StiffAttemptError::Solve(error));
             return (
                 StiffSolveAttemptReport {
                     solve_id,
                     result,
-                    completed_at: std::time::Instant::now(),
-                    cancellation_at_return: StiffCancellationDisposition::NotRequested,
+                    completed_at,
+                    cancellation_at_return,
                     telemetry: None,
                     partial_trajectory: None,
                 },
@@ -1972,6 +2109,46 @@ impl PreparedStiffSolver {
         error: Option<&StiffAttemptError>,
     ) -> Option<StiffDiagnosticTrajectory> {
         let solver = self.kind();
+        if matches!(error?, StiffAttemptError::Solve(StiffSolveError::Lsode2(_))) {
+            if let Self::Lsode2(native) = self
+                && let Some(partial) = native.last_native_failure_state()
+            {
+                let expected_values = partial
+                    .accepted_t_history
+                    .len()
+                    .checked_mul(partial.accepted_y_history.first()?.len())?;
+                let width = partial.accepted_y_history.first()?.len();
+                if expected_values
+                    == partial
+                        .accepted_y_history
+                        .iter()
+                        .map(Vec::len)
+                        .sum::<usize>()
+                    && partial.accepted_y_history.len() == partial.accepted_t_history.len()
+                    && partial
+                        .accepted_y_history
+                        .iter()
+                        .all(|row| row.len() == width)
+                {
+                    let values = partial
+                        .accepted_y_history
+                        .iter()
+                        .flat_map(|row| row.iter().copied())
+                        .collect::<Vec<_>>();
+                    return Some(StiffDiagnosticTrajectory {
+                        solve_id,
+                        solver,
+                        axis: DVector::from_vec(partial.accepted_t_history.clone()),
+                        values: DMatrix::from_row_slice(
+                            partial.accepted_t_history.len(),
+                            width,
+                            &values,
+                        ),
+                        accepted_steps: Some(partial.accepted_steps),
+                    });
+                }
+            }
+        }
         if matches!(
             error?,
             StiffAttemptError::Cancelled(StiffCancellationError::Bdf(_))

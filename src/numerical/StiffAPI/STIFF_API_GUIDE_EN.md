@@ -183,6 +183,36 @@ let outcome = prepared.try_solve_with_parameter_values_in_interval(
 )?;
 ```
 
+For a reportable independent run that also needs cooperative cancellation,
+configured bounds and events, use
+`try_solve_with_parameter_values_in_interval_and_events_and_cancellation_report`.
+It accepts a fresh interval, initial state and complete numeric parameter vector
+on every call. It does not continue from the preceding endpoint. Prepared
+symbolic/AOT callbacks and the configured bounds/event definitions are reused;
+only event history and native integration state are reset. The report's
+`solve_id` correlates its result, telemetry and diagnostic-only partial
+trajectory. For LSODE2, use `lsode2_delta` for per-attempt counters; the nested
+native telemetry snapshot is explicitly lifecycle-cumulative. An already
+cancelled token returns before applying the candidate state or parameters.
+
+```rust,ignore
+let attempt = prepared
+    .try_solve_with_parameter_values_in_interval_and_events_and_cancellation_report(
+        0.0,
+        nalgebra::DVector::from_vec(vec![0.2]),
+        1.0,
+        nalgebra::DVector::from_vec(vec![0.1]),
+        Some(cancellation_token),
+    );
+match attempt.report.result {
+    Ok(outcome) => { /* this attempt's successful outcome */ }
+    Err(error) => {
+        // `partial_trajectory` is diagnostic output, not a solution.
+        eprintln!("attempt {} failed: {error}", attempt.report.solve_id);
+    }
+}
+```
+
 Radau initial values are part of its request (`initial_state` and
 `parameters`) because native Radau receives them at every `solve` call. The
 other three routes keep their initial state in native configuration. The
@@ -190,7 +220,9 @@ number of Radau parameter values must match the declarations in
 `RadauProblem::with_parameter_names`.
 
 See `examples/stiff_api_initial_state_rebind.rs` for a complete Rust example
-that changes only `y0` through the common facade.
+that changes only `y0` through the common facade, and
+`examples/stiff_api_independent_attempts.rs` for fresh parameter-rebound
+attempts with bounds, terminal events, cancellation-aware reports and retries.
 
 ## Output Sampling
 
@@ -202,7 +234,10 @@ retained accepted trajectory with piecewise-linear interpolation. Early stops
 return only requested points reached by the solve; no route extrapolates or
 changes its accepted-step trajectory to hit the output grid. Sampling does not
 invoke additional RHS or Jacobian callbacks. See each solver guide for its
-native setup and accessors.
+native setup and accessors. `examples/stiff_api_resampling.rs` demonstrates
+BDF-native sampling and then explicitly reduces the materialized trajectory;
+`examples/stiff_api_transactional_segments.rs` demonstrates event-driven
+segments and preservation of the last committed output after a failed candidate.
 
 ## Results and Errors
 

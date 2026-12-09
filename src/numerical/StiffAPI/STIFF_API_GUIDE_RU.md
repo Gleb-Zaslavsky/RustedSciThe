@@ -39,6 +39,18 @@ report API или при обработке ошибки, а не на кажд�
 endpoint только как диагностику; событие внутри шага не публикуется. Terminal
 event возвращается, если отмена на этой контрольной точке не была запрошена.
 
+Для независимых запусков с новыми `t0`, `y0`, `t_bound` и полным вектором
+параметров используйте
+`try_solve_with_parameter_values_in_interval_and_events_and_cancellation_report`.
+Метод сохраняет prepared callbacks/AOT, настройки bounds и definitions events,
+но сбрасывает численное состояние интегратора и историю событий для каждой
+попытки. Он не продолжает от предыдущей конечной точки. Результат несёт свой
+`solve_id`, typed outcome/error, telemetry, cancellation disposition,
+occurrences/termination и diagnostic-only partial trajectory. Для LSODE2
+вложенный native snapshot кумулятивный; `lsode2_delta` предназначен для метрик
+конкретной попытки. Уже отменённый token возвращает `CancelledBeforeStart` до
+применения candidate `y0` и параметров.
+
 ## Выбор маршрута и запуск
 
 `StiffSolverRequest` хранит типизированную конфигурацию выбранного солвера.
@@ -126,6 +138,23 @@ let outcome = prepared.try_solve_with_parameter_values_in_interval(
 потому что native Radau принимает их при каждом `solve`; другие три маршрута
 хранят начальное состояние в native-конфигурации. Число параметров Radau должно
 совпадать с декларацией `RadauProblem::with_parameter_names`.
+
+Полный runnable пример независимых попыток с параметрами, hard bounds,
+terminal event, cancellation-aware report и повторным запуском на том же
+prepared solver: `examples/stiff_api_independent_attempts.rs`. Для сегментов,
+которые стартуют от последней принятой точки и публикуют кандидат транзакционно,
+см. `examples/stiff_api_transactional_segments.rs`; это отдельная семантика,
+не независимый rebind запуск.
+
+## Native sampling и нормализация траектории
+
+BDF и LSODE2 могут вычислять вывод на заданной `SampleGrid` средствами своей
+native dense output; этот режим нужно настроить до подготовки solver-а. Это
+предпочтительно, когда требуется равномерная сетка с точностью native
+интерполятора. Дополнительно готовую траекторию можно явно нормализовать
+общей утилитой: она прореживает точки выбранной политикой либо добавляет точки
+линейной интерполяцией. Второй шаг уже не обращается к solver-у и не повышает
+точность исходного решения. Пример обоих уровней: `examples/stiff_api_resampling.rs`.
 
 Если меняется только начальное состояние на текущем интервале, используйте
 `try_solve_with_initial_state(y0)`. Вариант

@@ -452,6 +452,7 @@ pub struct Lsode2Solver {
     native_integration_solve: Option<Lsode2NativeIntegrationSummary>,
     native_override_status: Option<String>,
     native_override_result: Option<(DVector<f64>, DMatrix<f64>)>,
+    last_native_failure_state: Option<Lsode2NativePartialState>,
     last_native_switch_telemetry: Option<Lsode2SwitchTelemetry>,
     switch_telemetry_hints: Lsode2SwitchTelemetryHints,
     logging_level: SolverLogLevel,
@@ -558,6 +559,7 @@ impl Lsode2Solver {
             native_integration_solve: None,
             native_override_status: None,
             native_override_result: None,
+            last_native_failure_state: None,
             last_native_switch_telemetry: None,
             switch_telemetry_hints: Lsode2SwitchTelemetryHints::default(),
             logging_level: SolverLogLevel::Off,
@@ -712,6 +714,20 @@ impl Lsode2Solver {
 
     pub fn event_occurrences(&self) -> Option<&[IvpEventOccurrence]> {
         self.events.as_ref().map(IvpEventMonitor::occurrences)
+    }
+
+    pub(crate) fn reset_event_attempt(&mut self) {
+        if let Some(events) = &mut self.events {
+            events.reset_attempt();
+        }
+    }
+
+    pub(crate) fn clear_last_native_failure_state(&mut self) {
+        self.last_native_failure_state = None;
+    }
+
+    pub(crate) fn last_native_failure_state(&self) -> Option<&Lsode2NativePartialState> {
+        self.last_native_failure_state.as_ref()
     }
 
     pub fn config(&self) -> &Lsode2ProblemConfig {
@@ -956,6 +972,7 @@ impl Lsode2Solver {
     ) -> Result<(), Lsode2Error> {
         let _logging_scope = SolverLogGuard::enter(self.logging_level);
         self.sampled_result = None;
+        self.last_native_failure_state = None;
         if let Some(events) = self.events.as_mut() {
             events.reset_attempt();
             let parameter_values = self
@@ -1614,6 +1631,7 @@ impl Lsode2Solver {
             }
         }
         merge_native_statistics(&mut self.native_statistics, &outcome.statistics);
+        self.last_native_failure_state = outcome.failed_state;
         if let Some(violation) = outcome.state_bound_violation {
             return Err(Lsode2Error::StateBoundViolation(violation));
         }
