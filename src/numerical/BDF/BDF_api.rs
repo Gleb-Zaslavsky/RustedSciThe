@@ -863,6 +863,7 @@ pub struct ODEsolver {
     state_bounds: Option<IvpStateBounds>,
     pending_state_bound_violation: Option<IvpStateBoundViolation>,
     events: Option<IvpEventMonitor>,
+    boundary_trial_terminal_event: bool,
 }
 impl ODEsolver {
     /// Configure optional hard state bounds before backend preparation.
@@ -1033,6 +1034,7 @@ impl ODEsolver {
             state_bounds: None,
             pending_state_bound_violation: None,
             events: None,
+            boundary_trial_terminal_event: false,
         }
     }
 
@@ -2292,7 +2294,7 @@ impl ODEsolver {
         let _ = self.try_step();
     }
 
-    fn try_step(&mut self) -> Result<(), BdfStepError> {
+    fn try_step(&mut self) -> Result<(), BdfSolveError> {
         let t = self.Solver_instance.t;
         if t == self.t_bound {
             self.Solver_instance.t_old = Some(t);
@@ -2311,8 +2313,63 @@ impl ODEsolver {
 
         if !success {
             let error = error.unwrap_or(BdfStepError::StepSizeUnderflow);
+            if self.events.is_some()
+                && let (Some(trial_time), Some(start_time)) = (
+                    self.Solver_instance.boundary_event_trial_time,
+                    self.Solver_instance.boundary_event_start_time,
+                )
+            {
+                let start_state = &self.Solver_instance.boundary_event_start_state;
+                let trial_state = &self.Solver_instance.boundary_event_trial_state;
+                let state_bounds = self.state_bounds.as_ref();
+                let scan = self
+                    .events
+                    .as_mut()
+                    .expect("checked event monitor")
+                    .scan_trial_segment_for_terminal(
+                        trial_time,
+                        trial_state,
+                        |time, output| {
+                            let fraction = (time - start_time) / (trial_time - start_time);
+                            for ((value, &start), &trial) in
+                                output.iter_mut().zip(start_state).zip(trial_state)
+                            {
+                                *value = start + fraction * (trial - start);
+                            }
+                            Ok::<(), BdfDenseOutputError>(())
+                        },
+                        |occurrence| {
+                            state_bounds
+                                .and_then(|bounds| {
+                                    bounds.violation(occurrence.time, &occurrence.state)
+                                })
+                                .is_none()
+                        },
+                    );
+                match scan {
+                    Ok(true) => {
+                        let Some((event_time, event_state)) = self
+                            .events
+                            .as_ref()
+                            .and_then(IvpEventMonitor::terminal_occurrence)
+                            .map(|occurrence| (occurrence.time, occurrence.state.clone()))
+                        else {
+                            self.status = BdfStatus::Failed;
+                            return Err(BdfSolveError::Step(error));
+                        };
+                        self.Solver_instance.t = event_time;
+                        self.Solver_instance.y.copy_from_slice(&event_state);
+                        self.Solver_instance.t_old = Some(start_time);
+                        self.status = BdfStatus::StoppedByEvent;
+                        self.boundary_trial_terminal_event = true;
+                        return Ok(());
+                    }
+                    Ok(false) => {}
+                    Err(error) => return Err(BdfSolveError::EventScan(error)),
+                }
+            }
             self.status = BdfStatus::Failed;
-            return Err(error);
+            return Err(BdfSolveError::Step(error));
         }
 
         if self.Solver_instance.direction * (self.Solver_instance.t - self.t_bound) >= 0.0 {
@@ -2540,11 +2597,12 @@ impl ODEsolver {
                 bdf_step_ms += start.elapsed().as_secs_f64() * 1_000.0;
             }
             if let Err(error) = step_result {
-                failure = Some(BdfSolveError::Step(error));
+                failure = Some(error);
                 break;
             }
             if self.Solver_instance.t != previous_time
                 && let Some(history) = self.dense_history.as_mut()
+                && !self.boundary_trial_terminal_event
             {
                 self.Solver_instance
                     .record_last_accepted_dense_segment(history);
@@ -2573,7 +2631,9 @@ impl ODEsolver {
                 break;
             }
 
-            let terminal_event = if let Some(events) = self.events.as_mut() {
+            let terminal_event = if self.boundary_trial_terminal_event {
+                true
+            } else if let Some(events) = self.events.as_mut() {
                 let accepted_time = self.Solver_instance.t;
                 let accepted_state = &self.Solver_instance.y;
                 match events.scan_accepted_segment(
@@ -2617,13 +2677,24 @@ impl ODEsolver {
             } else {
                 self.Solver_instance.t
             };
-            if let Err(error) = self.collect_native_samples_for_last_step(
-                &mut sample_index,
-                sample_end,
-                &mut sample_scratch,
-                &mut sampled_times,
-                &mut sampled_values,
-            ) {
+            let sample_result = if self.boundary_trial_terminal_event {
+                self.collect_boundary_trial_samples(
+                    &mut sample_index,
+                    sample_end,
+                    &mut sample_scratch,
+                    &mut sampled_times,
+                    &mut sampled_values,
+                )
+            } else {
+                self.collect_native_samples_for_last_step(
+                    &mut sample_index,
+                    sample_end,
+                    &mut sample_scratch,
+                    &mut sampled_times,
+                    &mut sampled_values,
+                )
+            };
+            if let Err(error) = sample_result {
                 self.append_current_state(&mut times, &mut states);
                 self.status = BdfStatus::Failed;
                 failure = Some(BdfSolveError::Sampling(error));
@@ -2634,13 +2705,17 @@ impl ODEsolver {
                     .events
                     .as_ref()
                     .and_then(IvpEventMonitor::terminal_occurrence)
-                    .expect("terminal scan must retain its localized occurrence");
-                if let Some(history) = self.dense_history.as_mut() {
+                    .expect("terminal scan must retain its localized occurrence")
+                    .clone();
+                if self.boundary_trial_terminal_event {
+                    self.record_boundary_trial_dense_segment(occurrence.time, &occurrence.state);
+                } else if let Some(history) = self.dense_history.as_mut() {
                     history.truncate_last_segment(occurrence.time);
                 }
                 times.push(occurrence.time);
                 states.push(DVector::from_column_slice(&occurrence.state));
                 self.status = BdfStatus::StoppedByEvent;
+                self.boundary_trial_terminal_event = false;
             } else {
                 self.append_current_state(&mut times, &mut states);
             }
@@ -2845,6 +2920,84 @@ impl ODEsolver {
             *next_sample += 1;
         }
         Ok(())
+    }
+
+    fn collect_boundary_trial_samples(
+        &self,
+        next_sample: &mut usize,
+        through_time: f64,
+        scratch: &mut [f64],
+        sampled_times: &mut Vec<f64>,
+        sampled_values: &mut Vec<f64>,
+    ) -> Result<(), BdfSamplingError> {
+        let Some(grid) = &self.sample_grid else {
+            return Ok(());
+        };
+        let Some(start_time) = self.Solver_instance.boundary_event_start_time else {
+            return Err(BdfSamplingError::DenseOutput(
+                BdfDenseOutputError::NoAcceptedStep,
+            ));
+        };
+        let Some(trial_time) = self.Solver_instance.boundary_event_trial_time else {
+            return Err(BdfSamplingError::DenseOutput(
+                BdfDenseOutputError::NoAcceptedStep,
+            ));
+        };
+        let start = &self.Solver_instance.boundary_event_start_state;
+        let trial = &self.Solver_instance.boundary_event_trial_state;
+        let forward = trial_time > start_time;
+        while *next_sample < grid.len() {
+            let time = grid.times()[*next_sample];
+            let after_start = if forward {
+                time > start_time
+            } else {
+                time < start_time
+            };
+            let reached = if forward {
+                time <= through_time
+            } else {
+                time >= through_time
+            };
+            if !after_start {
+                *next_sample += 1;
+                continue;
+            }
+            if !reached {
+                break;
+            }
+            let fraction = (time - start_time) / (trial_time - start_time);
+            for ((value, &left), &right) in scratch.iter_mut().zip(start).zip(trial) {
+                *value = left + fraction * (right - left);
+            }
+            sampled_times.push(time);
+            sampled_values.extend_from_slice(scratch);
+            *next_sample += 1;
+        }
+        Ok(())
+    }
+
+    fn record_boundary_trial_dense_segment(&mut self, end_time: f64, end_state: &[f64]) {
+        let Some(history) = self.dense_history.as_mut() else {
+            return;
+        };
+        let Some(start_time) = self.Solver_instance.boundary_event_start_time else {
+            return;
+        };
+        let start_state = &self.Solver_instance.boundary_event_start_state;
+        let scale = end_time - start_time;
+        if !scale.is_finite() || scale == 0.0 {
+            return;
+        }
+        let dimension = end_state.len();
+        let mut coefficients = Vec::with_capacity(dimension.saturating_mul(2));
+        coefficients.extend_from_slice(end_state);
+        coefficients.extend(
+            end_state
+                .iter()
+                .zip(start_state)
+                .map(|(&end, &start)| end - start),
+        );
+        history.record_nordsieck_step((start_time, end_time), end_time, scale, 1, &coefficients);
     }
 
     fn cancelled_snapshot(&self, elapsed: Option<std::time::Duration>) -> BdfCancelledSnapshot {

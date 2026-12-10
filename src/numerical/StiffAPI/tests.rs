@@ -541,9 +541,126 @@ fn nonlinear_terminal_event_on_hard_bound_uses_native_accepted_segment() {
             let last = trajectory.axis.len() - 1;
             assert!((trajectory.axis[last] - event_time).abs() <= 1e-12);
             assert!((trajectory.values[(last, 0)] - 1.0).abs() <= 1e-9);
-            assert!(trajectory.values.column(0).iter().all(|value| *value <= 1.0));
+            assert!(
+                trajectory
+                    .values
+                    .column(0)
+                    .iter()
+                    .all(|value| *value <= 1.0)
+            );
         }
     }
+}
+
+#[test]
+fn bdf_nonlinear_bound_events_localize_across_fresh_rebound_segments() {
+    use crate::numerical::ivp_events::{IvpEventDefinition, IvpEventDirection, IvpEventOptions};
+
+    let options = BdfSolverOptions::for_bdf(
+        vec![
+            Expr::parse_expression("2*p0/y0"),
+            Expr::parse_expression("0.5*p1/y1"),
+        ],
+        vec!["y0".into(), "y1".into()],
+        "t".into(),
+        0.0,
+        DVector::from_vec(vec![0.9, 0.8]),
+        0.5,
+        0.1,
+        1e-8,
+        1e-10,
+        None,
+        false,
+        None,
+    )
+    .with_equation_parameters(vec!["p0".into(), "p1".into()])
+    .with_equation_parameter_values(DVector::from_vec(vec![1.0, 1.0]));
+    let bounds =
+        IvpStateBounds::try_new(vec![Some(0.0), Some(0.0)], vec![Some(1.0), Some(1.0)]).unwrap();
+    let mut prepared = StiffSolverRequest::Bdf { options }
+        .prepare_with_state_bounds(None, bounds)
+        .unwrap();
+    let event_options = IvpEventOptions::try_new(1e-10, 100, 4).unwrap();
+
+    prepared
+        .try_set_events(
+            vec![
+                IvpEventDefinition::new(
+                    "upper_y0",
+                    Expr::parse_expression("y0-1"),
+                    IvpEventDirection::Rising,
+                    true,
+                ),
+                IvpEventDefinition::new(
+                    "upper_y1",
+                    Expr::parse_expression("y1-1"),
+                    IvpEventDirection::Rising,
+                    true,
+                ),
+            ],
+            event_options,
+        )
+        .unwrap();
+
+    let first = prepared.try_solve_with_parameter_values_in_interval_and_events_report(
+        0.0,
+        DVector::from_vec(vec![0.9, 0.8]),
+        0.5,
+        DVector::from_vec(vec![1.0, 1.0]),
+    );
+    assert!(first.report.result.is_ok(), "{:?}", first.report.result);
+    assert_eq!(
+        first.termination,
+        Some(StiffAttemptTermination::TerminalEvent)
+    );
+    let first_events = first.event_occurrences.unwrap();
+    assert_eq!(first_events.len(), 1);
+    assert_eq!(first_events[0].id, "upper_y0");
+    assert!((first_events[0].time - 0.0475).abs() <= 2e-8);
+    assert!((first_events[0].state[0] - 1.0).abs() <= 1e-10);
+    assert!(first_events[0].state.iter().all(|value| *value <= 1.0));
+
+    prepared
+        .try_set_events(
+            vec![IvpEventDefinition::new(
+                "upper_y1",
+                Expr::parse_expression("y1-1"),
+                IvpEventDirection::Rising,
+                true,
+            )],
+            event_options,
+        )
+        .unwrap();
+    let second = prepared.try_solve_with_parameter_values_in_interval_and_events_report(
+        first_events[0].time,
+        DVector::from_vec(first_events[0].state.clone()),
+        0.5,
+        DVector::from_vec(vec![0.0, 1.0]),
+    );
+    assert_ne!(second.report.solve_id, first.report.solve_id);
+    assert!(second.report.result.is_ok(), "{:?}", second.report.result);
+    assert_eq!(
+        second.termination,
+        Some(StiffAttemptTermination::TerminalEvent)
+    );
+    let second_events = second.event_occurrences.unwrap();
+    assert_eq!(second_events.len(), 1);
+    assert_eq!(second_events[0].id, "upper_y1");
+    assert!(
+        (second_events[0].time - 0.36).abs() <= 5e-8,
+        "event time={} differs from analytic time 0.36",
+        second_events[0].time
+    );
+    assert!((second_events[0].state[0] - 1.0).abs() <= 1e-10);
+    assert!((second_events[0].state[1] - 1.0).abs() <= 1e-10);
+    assert!(second_events[0].state.iter().all(|value| *value <= 1.0));
+
+    let trajectory = prepared.trajectory_view().unwrap();
+    let last = trajectory.axis.len() - 1;
+    assert!((trajectory.axis[last] - second_events[0].time).abs() <= 1e-12);
+    assert!((trajectory.values[(last, 0)] - second_events[0].state[0]).abs() <= 1e-12);
+    assert!((trajectory.values[(last, 1)] - second_events[0].state[1]).abs() <= 1e-12);
+    assert!(trajectory.values.iter().all(|value| *value <= 1.0));
 }
 
 #[test]

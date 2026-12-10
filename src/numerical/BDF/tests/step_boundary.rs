@@ -495,6 +495,7 @@ fn newton_iteration_count_includes_rate_divergence_check() {
         &mut Default::default(),
         &mut workspace,
         None,
+        None,
     )
     .unwrap();
 
@@ -630,6 +631,7 @@ fn bdf_hard_bounds_abort_newton_before_evaluating_updated_invalid_state() {
         &mut Default::default(),
         &mut workspace,
         Some(&bounds),
+        None,
     ) {
         Ok(_) => panic!("Newton update beyond the bound must abort immediately"),
         Err(error) => error,

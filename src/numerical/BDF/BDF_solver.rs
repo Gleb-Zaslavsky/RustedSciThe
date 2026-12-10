@@ -981,6 +981,7 @@ fn solve_bdf_system<F>(
     timing_scopes: &mut BdfTimingScopes,
     workspace: &mut NewtonWorkspace,
     state_bounds: Option<&IvpStateBounds>,
+    mut boundary_trial_state: Option<&mut [f64]>,
 ) -> Result<NewtonSystemResult, BdfStepError>
 where
     F: Fn(f64, &DVector<f64>) -> DVector<f64>,
@@ -996,6 +997,9 @@ where
         if let Some(violation) =
             state_bounds.and_then(|bounds| bounds.violation(t_new, workspace.state.as_slice()))
         {
+            if let Some(trial_state) = boundary_trial_state.as_deref_mut() {
+                trial_state.copy_from_slice(workspace.state.as_slice());
+            }
             return Err(BdfStepError::StateBoundViolation(violation));
         }
         let f = fun(t_new, &workspace.state);
@@ -1053,6 +1057,9 @@ where
         if let Some(violation) =
             state_bounds.and_then(|bounds| bounds.violation(t_new, workspace.state.as_slice()))
         {
+            if let Some(trial_state) = boundary_trial_state.as_deref_mut() {
+                trial_state.copy_from_slice(workspace.state.as_slice());
+            }
             return Err(BdfStepError::StateBoundViolation(violation));
         }
         if let Some(start) = state_update_start {
@@ -1305,6 +1312,10 @@ pub struct BDF {
     logging_level: SolverLogLevel,
     pub direction: f64,
     state_bounds: Option<IvpStateBounds>,
+    pub(crate) boundary_event_trial_time: Option<f64>,
+    pub(crate) boundary_event_trial_state: Vec<f64>,
+    pub(crate) boundary_event_start_time: Option<f64>,
+    pub(crate) boundary_event_start_state: Vec<f64>,
 }
 
 impl Display for BDF {
@@ -1431,6 +1442,10 @@ impl BDF {
             logging_level: SolverLogLevel::Off,
             n: 0,
             t_old: None,
+            boundary_event_trial_time: None,
+            boundary_event_trial_state: Vec::new(),
+            boundary_event_start_time: None,
+            boundary_event_start_state: Vec::new(),
         }
     }
 
@@ -2159,6 +2174,8 @@ impl BDF {
         };
         // prelude imitates super class in python package
         self.prelude(fun, t0, y0, t_bound);
+        self.boundary_event_trial_time = None;
+        self.boundary_event_start_time = None;
         self.state_bounds = state_bounds;
         solver_info!("prelude done");
         // initialize parameters, if some parameters are not provided by the user then we will use special functions
@@ -2412,7 +2429,14 @@ impl BDF {
         &mut self,
         boundary_event_retry: bool,
     ) -> (bool, Option<BdfStepError>) {
+        const MAX_BOUNDARY_EVENT_RETRIES: usize = 4;
         let t = self.t;
+        self.boundary_event_trial_time = None;
+        self.boundary_event_start_time = None;
+        if boundary_event_retry {
+            self.boundary_event_trial_state.resize(self.n, 0.0);
+            self.boundary_event_start_state.resize(self.n, 0.0);
+        }
         if !t.is_finite() || !self.h_abs.is_finite() || self.h_abs <= 0.0 {
             return (false, Some(BdfStepError::InvalidStepSize));
         }
@@ -2469,6 +2493,7 @@ impl BDF {
         let mut newton_failed = false;
         let mut last_newton_failure = None;
         let mut step_accepted = false;
+        let mut boundary_event_retries = 0usize;
         // scale preallocation
         let mut scale = DVector::zeros(self.n);
         let mut newton_workspace = NewtonWorkspace::new(self.n);
@@ -2519,13 +2544,26 @@ impl BDF {
                 .as_ref()
                 .and_then(|bounds| bounds.violation(t_new, y_predict.as_slice()))
             {
+                if boundary_event_retry {
+                    boundary_event_retries = boundary_event_retries.saturating_add(1);
+                    if boundary_event_retries >= MAX_BOUNDARY_EVENT_RETRIES {
+                        self.boundary_event_trial_time = Some(t_new);
+                        self.boundary_event_trial_state
+                            .copy_from_slice(y_predict.as_slice());
+                        self.boundary_event_start_time = Some(t);
+                        self.boundary_event_start_state
+                            .copy_from_slice(self.y.as_slice());
+                        return (false, Some(BdfStepError::StateBoundViolation(violation)));
+                    }
+                }
                 if boundary_event_retry
                     && let Some(hit_time) =
                         violation.estimate_linear_boundary_hit_time(t, self.y.as_slice())
                 {
                     let hit_h = (hit_time - t).abs();
-                    let factor = hit_h / h_abs;
-                    if factor.is_finite() && factor > 0.0 && factor < 1.0 {
+                    let attempted_h = (t_new - t).abs();
+                    let factor = hit_h / attempted_h;
+                    if hit_h.is_finite() && hit_h > 0.0 && hit_h < attempted_h {
                         h_abs = hit_h;
                         change_D(&mut D, order, factor);
                         self.n_equal_steps = 0;
@@ -2607,17 +2645,27 @@ impl BDF {
                     &mut self.operation_timing_scopes,
                     &mut newton_workspace,
                     self.state_bounds.as_ref(),
+                    boundary_event_retry.then_some(self.boundary_event_trial_state.as_mut_slice()),
                 ) {
                     Ok(result) => result,
                     Err(BdfStepError::StateBoundViolation(violation)) if boundary_event_retry => {
+                        boundary_event_retries = boundary_event_retries.saturating_add(1);
+                        if boundary_event_retries >= MAX_BOUNDARY_EVENT_RETRIES {
+                            self.boundary_event_trial_time = Some(t_new);
+                            self.boundary_event_start_time = Some(t);
+                            self.boundary_event_start_state
+                                .copy_from_slice(self.y.as_slice());
+                            return (false, Some(BdfStepError::StateBoundViolation(violation)));
+                        }
                         let Some(hit_time) =
                             violation.estimate_linear_boundary_hit_time(t, self.y.as_slice())
                         else {
                             return (false, Some(BdfStepError::StateBoundViolation(violation)));
                         };
                         let hit_h = (hit_time - t).abs();
-                        let factor = hit_h / h_abs;
-                        if !factor.is_finite() || factor <= 0.0 || factor >= 1.0 {
+                        let attempted_h = (t_new - t).abs();
+                        let factor = hit_h / attempted_h;
+                        if !hit_h.is_finite() || hit_h <= 0.0 || hit_h >= attempted_h {
                             return (false, Some(BdfStepError::StateBoundViolation(violation)));
                         }
                         h_abs = hit_h;

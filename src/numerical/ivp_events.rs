@@ -511,6 +511,49 @@ impl IvpEventMonitor {
         }
         Ok(self.terminal_hit)
     }
+
+    /// Transactionally inspect a rejected solver trial for a terminal event.
+    /// The caller must provide an interpolation that is safe for event-only
+    /// evaluation; RHS/Jacobian callbacks are not involved. If no acceptable
+    /// terminal root is found, event history is restored to the last accepted
+    /// endpoint so trial-only/nonterminal crossings are not published.
+    pub(crate) fn scan_trial_segment_for_terminal<E>(
+        &mut self,
+        endpoint_time: f64,
+        endpoint_state: &[f64],
+        mut interpolate: impl FnMut(f64, &mut [f64]) -> Result<(), E>,
+        mut accept_root: impl FnMut(&IvpEventOccurrence) -> bool,
+    ) -> Result<bool, IvpEventScanError<E>> {
+        let previous_values = self.previous_values.clone();
+        let previous_time = self.previous_time;
+        let previous_initialized = self.initialized;
+        let previous_terminal_hit = self.terminal_hit;
+        let previous_occurrences_len = self.occurrences.len();
+        let result = self.scan_accepted_segment(endpoint_time, endpoint_state, |time, output| {
+            interpolate(time, output)
+        });
+        match result {
+            Ok(true) if self.terminal_occurrence().is_some_and(&mut accept_root) => Ok(true),
+            Ok(_) => {
+                self.previous_values.copy_from_slice(&previous_values);
+                self.previous_time = previous_time;
+                self.initialized = previous_initialized;
+                self.terminal_hit = previous_terminal_hit;
+                self.occurrences.truncate(previous_occurrences_len);
+                self.candidates.clear();
+                Ok(false)
+            }
+            Err(error) => {
+                self.previous_values.copy_from_slice(&previous_values);
+                self.previous_time = previous_time;
+                self.initialized = previous_initialized;
+                self.terminal_hit = previous_terminal_hit;
+                self.occurrences.truncate(previous_occurrences_len);
+                self.candidates.clear();
+                Err(error)
+            }
+        }
+    }
 }
 
 impl PreparedIvpEvents {
