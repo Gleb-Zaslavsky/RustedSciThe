@@ -121,6 +121,14 @@ pub enum Lsode2Error {
     InvalidConfig(String),
     GeneratedBackend(IvpBackendError),
     NativeStep(String),
+    NativeIntegrationLimitsExhausted {
+        final_t: f64,
+        t_bound: f64,
+        attempted_steps: usize,
+        accepted_steps: usize,
+        max_step_attempts: usize,
+        max_accepted_steps: usize,
+    },
     Bridge(BdfSolveError),
     StateBoundsConfiguration(IvpStateBoundsConfigError),
     StateBoundsMustBeSetBeforePreparation,
@@ -234,6 +242,17 @@ impl fmt::Display for Lsode2Error {
             Self::InvalidConfig(message) => write!(f, "{message}"),
             Self::GeneratedBackend(err) => write!(f, "{err}"),
             Self::NativeStep(message) => write!(f, "{message}"),
+            Self::NativeIntegrationLimitsExhausted {
+                final_t,
+                t_bound,
+                attempted_steps,
+                accepted_steps,
+                max_step_attempts,
+                max_accepted_steps,
+            } => write!(
+                f,
+                "LSODE2 native integration exhausted its step limits at t={final_t} before t_bound={t_bound} (attempted {attempted_steps}/{max_step_attempts}, accepted {accepted_steps}/{max_accepted_steps})"
+            ),
             Self::Bridge(error) => write!(f, "LSODE2 BDF bridge solve failed: {error}"),
             Self::StateBoundsConfiguration(error) => {
                 write!(f, "invalid LSODE2 state bounds: {error}")
@@ -272,6 +291,7 @@ impl std::error::Error for Lsode2Error {
             Self::UnsupportedBackend(_)
             | Self::InvalidConfig(_)
             | Self::NativeStep(_)
+            | Self::NativeIntegrationLimitsExhausted { .. }
             | Self::StateBoundsMustBeSetBeforePreparation
             | Self::Cancelled { .. } => None,
         }
@@ -728,6 +748,27 @@ impl Lsode2Solver {
 
     pub(crate) fn last_native_failure_state(&self) -> Option<&Lsode2NativePartialState> {
         self.last_native_failure_state.as_ref()
+    }
+
+    pub(crate) fn retain_native_limits_failure(&mut self) {
+        let Some(summary) = self.native_integration_solve.as_ref().filter(|summary| {
+            summary.termination_kind == Lsode2NativeTerminationKind::LimitsExhausted
+        }) else {
+            return;
+        };
+        self.last_native_failure_state = Some(Lsode2NativePartialState {
+            final_t: summary.final_t,
+            final_h: summary.final_h,
+            final_y: summary.final_y.clone(),
+            accepted_t_history: summary.accepted_t_history.clone(),
+            accepted_y_history: summary.accepted_y_history.clone(),
+            attempted_steps: summary.attempted_steps,
+            accepted_steps: summary.accepted_steps,
+            rejected_steps: summary.rejected_steps,
+            total_iterations: summary.total_iterations,
+        });
+        self.native_override_result = None;
+        self.sampled_result = None;
     }
 
     pub fn config(&self) -> &Lsode2ProblemConfig {

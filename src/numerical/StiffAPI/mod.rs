@@ -929,6 +929,36 @@ impl IvpParameterLoopSolution {
     }
 }
 
+fn reject_incomplete_lsode2_solve(
+    solver: &mut crate::numerical::LSODE2::Lsode2Solver,
+    summary: &crate::numerical::LSODE2::Lsode2SolveSummary,
+) -> Result<(), crate::numerical::LSODE2::Lsode2Error> {
+    let Some(native) = summary
+        .native_integration_solve
+        .as_ref()
+        .filter(|_| summary.native_termination_kind == Some("limits_exhausted"))
+    else {
+        return Ok(());
+    };
+    let (max_step_attempts, max_accepted_steps) = match solver.config().native_execution {
+        crate::numerical::LSODE2::Lsode2NativeExecutionConfig::NativeSolve {
+            max_step_attempts,
+            max_accepted_steps,
+        } => (max_step_attempts, max_accepted_steps),
+        _ => (native.attempted_steps, native.accepted_steps),
+    };
+    let error = crate::numerical::LSODE2::Lsode2Error::NativeIntegrationLimitsExhausted {
+        final_t: native.final_t,
+        t_bound: solver.config().t_bound,
+        attempted_steps: native.attempted_steps,
+        accepted_steps: native.accepted_steps,
+        max_step_attempts,
+        max_accepted_steps,
+    };
+    solver.retain_native_limits_failure();
+    Err(error)
+}
+
 fn take_transaction_output(
     prepared: &mut PreparedStiffSolver,
     outcome: StiffSolveOutcome,
@@ -1470,10 +1500,14 @@ impl PreparedStiffSolver {
                 solver.try_solve().map_err(StiffSolveError::BackwardEuler)?;
                 Ok(StiffSolveOutcome::BackwardEuler)
             }
-            Self::Lsode2(solver) => solver
-                .solve_with_summary()
-                .map(StiffSolveOutcome::Lsode2)
-                .map_err(StiffSolveError::Lsode2),
+            Self::Lsode2(solver) => {
+                let summary = solver
+                    .solve_with_summary()
+                    .map_err(StiffSolveError::Lsode2)?;
+                reject_incomplete_lsode2_solve(solver, &summary)
+                    .map_err(StiffSolveError::Lsode2)?;
+                Ok(StiffSolveOutcome::Lsode2(summary))
+            }
         }
     }
 
@@ -1532,10 +1566,15 @@ impl PreparedStiffSolver {
                     .map(StiffSolveOutcome::Radau)
                     .map_err(StiffCancellationError::Radau)
             }
-            Self::Lsode2(solver) => solver
-                .solve_with_cancellation_token(&cancellation)
-                .map(|()| StiffSolveOutcome::Lsode2(solver.summary()))
-                .map_err(StiffCancellationError::Lsode2),
+            Self::Lsode2(solver) => {
+                solver
+                    .solve_with_cancellation_token(&cancellation)
+                    .map_err(StiffCancellationError::Lsode2)?;
+                let summary = solver.summary();
+                reject_incomplete_lsode2_solve(solver, &summary)
+                    .map_err(StiffCancellationError::Lsode2)?;
+                Ok(StiffSolveOutcome::Lsode2(summary))
+            }
         }
     }
 

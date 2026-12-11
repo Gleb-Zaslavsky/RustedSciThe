@@ -1641,6 +1641,85 @@ fn stiff_api_lsode2_native_events_truncate_output_and_make_terminal_result_nonco
 }
 
 #[test]
+fn lsode2_does_not_report_time_bound_when_step_limit_stops_short_trajectory() {
+    use crate::numerical::ivp_events::{IvpEventDefinition, IvpEventDirection, IvpEventOptions};
+
+    let config = Lsode2ProblemConfig::new(
+        vec![Expr::parse_expression("p*(1-y)")],
+        vec!["y".into()],
+        "t".into(),
+        0.0,
+        DVector::from_element(1, 0.4),
+        0.5,
+        0.002,
+        1e-8,
+        1e-10,
+    )
+    .with_equation_parameters(vec!["p".into()])
+    .with_equation_parameter_values(DVector::from_element(1, 0.0))
+    .with_native_solve(64, 64);
+    let request = StiffSolverRequest::Lsode2 {
+        config,
+        logging_level: None,
+    };
+    let preset = StiffPreset::default()
+        .with_frontend(StiffFrontend::ExprLegacy)
+        .with_matrix_layout(StiffMatrixLayout::Dense)
+        .with_telemetry(SolverTelemetryMode::Counters)
+        .with_logging(SolverLogLevel::Off)
+        .with_callback_policy(StiffCallbackPolicy::Sequential);
+    let bounds = IvpStateBounds::try_new(vec![Some(0.0)], vec![Some(1.0)]).unwrap();
+    let mut prepared = request
+        .prepare_with_state_bounds(Some(&preset), bounds)
+        .unwrap();
+    prepared
+        .try_set_events(
+            vec![IvpEventDefinition::new(
+                "upper",
+                Expr::parse_expression("y-1"),
+                IvpEventDirection::Rising,
+                true,
+            )],
+            IvpEventOptions::try_new(1e-10, 64, 1).unwrap(),
+        )
+        .unwrap();
+    let attempt = prepared
+        .try_solve_with_parameter_values_in_interval_and_events_and_cancellation_report(
+            0.0,
+            DVector::from_element(1, 0.4),
+            0.5,
+            DVector::from_element(1, 0.0),
+            None,
+        );
+
+    assert!(matches!(
+        &attempt.report.result,
+        Err(StiffAttemptError::Solve(StiffSolveError::Lsode2(
+            crate::numerical::LSODE2::Lsode2Error::NativeIntegrationLimitsExhausted {
+                final_t,
+                t_bound,
+                accepted_steps: 64,
+                max_accepted_steps: 64,
+                ..
+            }
+        ))) if *final_t < 0.5 && *t_bound == 0.5
+    ));
+    assert_eq!(attempt.termination, None);
+    let partial = attempt
+        .report
+        .partial_trajectory
+        .as_ref()
+        .expect("limit exhaustion should expose diagnostic-only accepted work");
+    assert_eq!(partial.accepted_steps, Some(64));
+    let actual_t_end = *partial.axis.as_slice().last().unwrap();
+    assert!(actual_t_end < 0.5);
+    assert!(
+        actual_t_end > 0.0,
+        "diagnostic partial trajectory should report reached time, got {actual_t_end}"
+    );
+}
+
+#[test]
 fn stiff_api_lsode2_event_evaluation_failure_is_typed_and_keeps_prior_occurrences() {
     use crate::numerical::LSODE2::Lsode2Error;
     use crate::numerical::ivp_events::{IvpEventDefinition, IvpEventDirection, IvpEventOptions};
@@ -5559,7 +5638,7 @@ fn lsode2_bridge_request_preserves_direct_bridge_telemetry_and_restart() {
 }
 
 #[test]
-fn lsode2_native_limit_partial_result_survives_facade_restart() {
+fn lsode2_native_limit_is_typed_failure_in_stiff_api_and_restartable() {
     let config = lsode2_config()
         .with_native_sparse_faer_backend()
         .with_faithful_bdf_solve(1, 1);
@@ -5574,15 +5653,18 @@ fn lsode2_native_limit_partial_result_survives_facade_restart() {
     direct.solve().unwrap();
     assert!(matches!(
         dispatched.try_solve(),
-        Ok(StiffSolveOutcome::Lsode2(_))
+        Err(StiffSolveError::Lsode2(
+            crate::numerical::LSODE2::Lsode2Error::NativeIntegrationLimitsExhausted { .. }
+        ))
     ));
     assert_eq!(direct.status(), "finished_native_faithful_partial");
-    assert_eq!(direct.status(), dispatched.as_lsode2().unwrap().status());
-    assert_eq!(
-        direct.get_result(),
-        dispatched.as_lsode2().unwrap().get_result()
-    );
     assert!(!direct.get_result().0.is_empty());
+    let first_partial = dispatched
+        .as_lsode2()
+        .unwrap()
+        .last_native_failure_state()
+        .expect("StiffAPI retains the failed native trajectory diagnostically");
+    assert!(first_partial.final_t > 0.0 && first_partial.final_t < 0.1);
 
     direct
         .try_restart_with_initial_state(0.0, DVector::from_element(1, 2.0), 0.1)
@@ -5595,13 +5677,17 @@ fn lsode2_native_limit_partial_result_survives_facade_restart() {
     direct.solve().unwrap();
     assert!(matches!(
         dispatched.try_solve(),
-        Ok(StiffSolveOutcome::Lsode2(_))
+        Err(StiffSolveError::Lsode2(
+            crate::numerical::LSODE2::Lsode2Error::NativeIntegrationLimitsExhausted { .. }
+        ))
     ));
-    assert_eq!(
-        direct.get_result(),
-        dispatched.as_lsode2().unwrap().get_result()
-    );
     assert_eq!(direct.get_result().1[(0, 0)], 2.0);
+    let second_partial = dispatched
+        .as_lsode2()
+        .unwrap()
+        .last_native_failure_state()
+        .expect("retry should retain its own diagnostic trajectory");
+    assert!((second_partial.final_y[0] - 2.0).abs() < 1e-3);
 }
 
 #[test]

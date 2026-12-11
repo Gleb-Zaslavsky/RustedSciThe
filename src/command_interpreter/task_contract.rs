@@ -4113,6 +4113,27 @@ fn classify_lsode2_error(
             None,
             Value::Null,
         ),
+        NativeIntegrationLimitsExhausted {
+            final_t,
+            t_bound,
+            attempted_steps,
+            accepted_steps,
+            max_step_attempts,
+            max_accepted_steps,
+        } => error_class(
+            "ivp.lsode2.integration.limits_exhausted",
+            "lsode2_integration_limits_exhausted",
+            "solve",
+            None,
+            json!({
+                "final_time": final_t,
+                "time_bound": t_bound,
+                "attempted_steps": attempted_steps,
+                "accepted_steps": accepted_steps,
+                "max_step_attempts": max_step_attempts,
+                "max_accepted_steps": max_accepted_steps,
+            }),
+        ),
         Bridge(_) => error_class(
             "ivp.lsode2.bridge.failed",
             "lsode2_bridge_error",
@@ -9080,6 +9101,31 @@ mod tests {
         let schema: Value = serde_json::from_str(TASK_RESULT_JSON_SCHEMA).unwrap();
         let validator = jsonschema::validator_for(&schema).unwrap();
         assert!(validator.is_valid(&response), "schema rejected {response}");
+    }
+
+    #[test]
+    fn lsode2_limit_exhaustion_has_typed_json_error_guidance() {
+        let error = crate::numerical::LSODE2::Lsode2Error::NativeIntegrationLimitsExhausted {
+            final_t: 0.2,
+            t_bound: 0.5,
+            attempted_steps: 200_000,
+            accepted_steps: 200_000,
+            max_step_attempts: 200_000,
+            max_accepted_steps: 200_000,
+        };
+        let classification = super::classify_lsode2_error(&error);
+        assert_eq!(
+            classification.code,
+            "ivp.lsode2.integration.limits_exhausted"
+        );
+        assert_eq!(
+            classification.error_type,
+            "lsode2_integration_limits_exhausted"
+        );
+        assert_eq!(classification.stage, "solve");
+        assert_eq!(classification.details["final_time"], 0.2);
+        assert_eq!(classification.details["time_bound"], 0.5);
+        assert_eq!(classification.details["accepted_steps"], 200_000);
     }
 
     #[test]
