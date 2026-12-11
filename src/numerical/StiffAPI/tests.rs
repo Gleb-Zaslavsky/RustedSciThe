@@ -409,6 +409,135 @@ fn terminal_event_on_hard_upper_bound_localizes_before_rhs_crosses_bound() {
 }
 
 #[test]
+fn lsode2_auto_localizes_terminal_bound_event_after_default_probe_cadence() {
+    use crate::numerical::LSODE2::{
+        Lsode2ControllerConfig, Lsode2NativeExecutionConfig, Lsode2ResidualJacobianSource,
+        Lsode2SymbolicAssemblyBackend, Lsode2SymbolicExecutionMode,
+    };
+    use crate::numerical::ivp_events::{IvpEventDefinition, IvpEventDirection, IvpEventOptions};
+
+    let bounds = IvpStateBounds::try_new(vec![Some(0.0)], vec![Some(1.0)]).unwrap();
+    for assembly in [
+        Lsode2SymbolicAssemblyBackend::ExprLegacy,
+        Lsode2SymbolicAssemblyBackend::AtomView,
+    ] {
+        for probe_steps in [1, 5, 10, 19, 20, 1_000] {
+            let mut config = Lsode2ProblemConfig::new(
+                vec![Expr::parse_expression("2/y")],
+                vec!["y".into()],
+                "t".into(),
+                0.0,
+                DVector::from_element(1, 0.9),
+                0.5,
+                0.002,
+                1e-8,
+                1e-10,
+            )
+            .with_automatic_adams_bdf_controller()
+            .with_native_execution(Lsode2NativeExecutionConfig::native_solve(2_000, 2_000))
+            .with_residual_jacobian_source(Lsode2ResidualJacobianSource::Symbolic {
+                assembly,
+                execution: Lsode2SymbolicExecutionMode::LambdifyExpr,
+            });
+            config.first_step = Some(0.002);
+            config.telemetry = crate::symbolic::ivp_telemetry::IvpTelemetry::detailed();
+            config.controller = Lsode2ControllerConfig::automatic_adams_bdf()
+                .with_method_switch_probe_steps(probe_steps);
+
+            let mut prepared = StiffSolverRequest::Lsode2 {
+                config,
+                logging_level: None,
+            }
+            .prepare_with_state_bounds(None, bounds.clone())
+            .unwrap();
+            prepared
+                .try_set_events(
+                    vec![IvpEventDefinition::new(
+                        "upper",
+                        Expr::parse_expression("y-1"),
+                        IvpEventDirection::Rising,
+                        true,
+                    )],
+                    IvpEventOptions::try_new(1e-10, 64, 1).unwrap(),
+                )
+                .unwrap();
+
+            let attempt = prepared.try_solve_with_events_report(None);
+            assert!(
+                attempt.report.result.is_ok(),
+                "Auto {assembly:?} probe={probe_steps} should localize the bound event: {:?}",
+                attempt.report.result
+            );
+            assert_eq!(
+                attempt.termination,
+                Some(StiffAttemptTermination::TerminalEvent),
+                "assembly={assembly:?}, probe={probe_steps}"
+            );
+            let event = attempt.event_occurrences.unwrap().remove(0);
+            assert!((event.time - 0.0475).abs() <= 2e-7);
+            assert!((event.state[0] - 1.0).abs() <= 1e-10);
+            assert!(attempt.report.telemetry.is_some());
+
+            let trajectory = prepared.trajectory_view().unwrap();
+            let last = trajectory.axis.len() - 1;
+            assert!((trajectory.axis[last] - event.time).abs() <= 1e-12);
+            assert!((trajectory.values[(last, 0)] - 1.0).abs() <= 1e-10);
+            assert!(
+                trajectory
+                    .axis
+                    .as_slice()
+                    .windows(2)
+                    .all(|pair| { pair[1] - pair[0] <= 0.002 + 1e-12 })
+            );
+        }
+    }
+}
+
+#[test]
+fn lsode2_bound_failure_attempt_report_includes_native_telemetry() {
+    let mut config = Lsode2ProblemConfig::new(
+        vec![Expr::parse_expression("2/y")],
+        vec!["y".into()],
+        "t".into(),
+        0.0,
+        DVector::from_element(1, 0.9),
+        0.5,
+        0.002,
+        1e-8,
+        1e-10,
+    )
+    .with_automatic_adams_bdf_controller()
+    .with_native_execution(
+        crate::numerical::LSODE2::Lsode2NativeExecutionConfig::native_solve(2_000, 2_000),
+    );
+    config.first_step = Some(0.002);
+    config.telemetry = crate::symbolic::ivp_telemetry::IvpTelemetry::detailed();
+    let bounds = IvpStateBounds::try_new(vec![Some(0.0)], vec![Some(1.0)]).unwrap();
+    let mut prepared = StiffSolverRequest::Lsode2 {
+        config,
+        logging_level: None,
+    }
+    .prepare_with_state_bounds(None, bounds)
+    .unwrap();
+
+    let attempt = prepared.try_solve_with_report(None);
+    assert!(matches!(
+        attempt.result,
+        Err(StiffAttemptError::Solve(StiffSolveError::Lsode2(
+            crate::numerical::LSODE2::Lsode2Error::StateBoundViolation(_)
+        )))
+    ));
+    let telemetry = attempt
+        .telemetry
+        .expect("a started native failure report should carry the available snapshot");
+    let StiffTelemetrySnapshot::Lsode2 { native, .. } = telemetry.snapshot else {
+        panic!("expected LSODE2 native telemetry");
+    };
+    assert!(native.native_step_attempts > 0);
+    assert!(attempt.partial_trajectory.is_some());
+}
+
+#[test]
 fn nonlinear_terminal_event_on_hard_bound_uses_native_accepted_segment() {
     use crate::numerical::BE::BeSolverOptions;
     use crate::numerical::Radau::api::{RadauConfig, RadauProblem};
@@ -4344,6 +4473,56 @@ fn expr_dense_preset_changes_only_shared_axes() {
 }
 
 #[test]
+fn lambdify_preset_explicitly_disables_backward_euler_aot_resolution() {
+    let applicability = StiffPreset::lambdify()
+        .describe()
+        .solvers
+        .into_iter()
+        .find(|entry| entry.solver == StiffSolverKind::BackwardEuler)
+        .unwrap();
+    assert_eq!(
+        applicability.applicability,
+        StiffPresetApplicability::Supported
+    );
+
+    let mut options = BeSolverOptions::new(
+        vec![Expr::parse_expression("-y")],
+        vec!["y".into()],
+        "t".into(),
+        1e-8,
+        20,
+        Some(0.01),
+        0.0,
+        0.1,
+        DVector::from_element(1, 1.0),
+    );
+    options.telemetry_mode = crate::numerical::BE::BeTelemetryMode::Counters;
+    options.generated_backend_config.handoff_path =
+        Some(std::path::PathBuf::from("unused-be-handoff.json"));
+    options.generated_backend_config.build_policy = SymbolicIvpAotBuildPolicy::RequirePrebuilt;
+
+    StiffPreset::lambdify().apply_be(&mut options).unwrap();
+
+    assert!(options.generated_backend_config.resolver.is_none());
+    assert!(options.generated_backend_config.handoff_path.is_none());
+    assert_eq!(
+        options.generated_backend_config.build_policy,
+        SymbolicIvpAotBuildPolicy::UseIfAvailable
+    );
+    let mut solver = prepare_backward_euler(options, None).unwrap();
+    solver.try_solve().expect("explicit BE Lambdify solve");
+    let (_, states) = solver.get_result();
+    assert!(states.unwrap().iter().all(|value| value.is_finite()));
+    assert_eq!(
+        solver
+            .symbolic_ivp_telemetry_snapshot()
+            .expect("symbolic route telemetry should be available")
+            .execution,
+        crate::symbolic::ivp_telemetry::IvpTelemetryExecution::Lambdify
+    );
+}
+
+#[test]
 fn backend_rejects_structured_layout_instead_of_densifying() {
     let mut options = BeSolverOptions::new(
         vec![Expr::parse_expression("-y")],
@@ -5793,7 +5972,7 @@ fn solve_1d_preset_rejects_non_scalar_requests_before_native_preparation() {
 }
 
 #[test]
-fn backward_euler_does_not_claim_forced_lambdify() {
+fn backward_euler_accepts_explicit_lambdify_preset() {
     let mut options = BeSolverOptions::new(
         vec![Expr::parse_expression("-y")],
         vec!["y".into()],
@@ -5805,13 +5984,13 @@ fn backward_euler_does_not_claim_forced_lambdify() {
         1.0,
         DVector::from_element(1, 1.0),
     );
-    assert!(matches!(
-        StiffPreset::lambdify().apply_be(&mut options),
-        Err(StiffApiError::UnsupportedCapability {
-            solver: StiffSolverKind::BackwardEuler,
-            ..
-        })
-    ));
+    StiffPreset::lambdify().apply_be(&mut options).unwrap();
+    assert!(options.generated_backend_config.resolver.is_none());
+    assert!(options.generated_backend_config.handoff_path.is_none());
+    assert_eq!(
+        options.generated_backend_config.build_policy,
+        SymbolicIvpAotBuildPolicy::UseIfAvailable
+    );
 }
 
 #[test]

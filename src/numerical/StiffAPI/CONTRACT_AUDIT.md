@@ -27,7 +27,7 @@ than promising a Cartesian product of axes.
 | --- | --- | --- |
 | BDF | Dense linear layout only; requests for Sparse/Banded are rejected. | BDF order/step controls, callback factories, parameter binding, stop conditions and restart policy remain in `BdfSolverOptions`/`BdfSolver`. |
 | Radau | Dense/Sparse/BandedAuto and explicit symbolic bandwidth are distinct. Logging uses the shared `SolverLogLevel`, defaults to Off and is independent of telemetry. | Radau tolerances, step/retry limits, output policy, fresh parameterized solves, logging and dense-output sampling remain native. |
-| Backward Euler | Dense only; Sparse/Banded and forced-Lambdify requests are rejected rather than relabeled. | Fixed/heuristic step policy, Newton tolerance/limits, parameters, stop conditions and continuation remain in `BeSolverOptions`/`BE`. |
+| Backward Euler | Dense only; Sparse/Banded requests are rejected rather than relabeled. Explicit Lambdify clears generated-artifact resolver/handoff state and prevents AOT selection. | Fixed/heuristic step policy, Newton tolerance/limits, parameters, stop conditions and continuation remain in `BeSolverOptions`/`BE`. |
 | LSODE2 | Dense/Sparse/BandedAuto/explicit widths are preserved; automatic bandwidth requires symbolic structure. `PreparedAtom` and unsupported AOT/callback combinations are rejected. Native and Bridge execution are separate, not flattened. | Adams/BDF/Auto controller, forced linear backend, stop conditions, callback source, native execution limits and reconfiguration remain in `Lsode2ProblemConfig`/`Lsode2Solver`. |
 
 These constraints are guarded by `bdf_adapter_forwards_native_axes_and_rejects_unsupported_layouts`,

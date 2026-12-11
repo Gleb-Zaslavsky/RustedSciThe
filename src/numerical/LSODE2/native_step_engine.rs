@@ -539,6 +539,14 @@ impl Lsode2NativeStepEngine {
         }
     }
 
+    pub fn clamp_step_to_max_step(&mut self, max_step: f64) -> Result<(), IvpBackendError> {
+        match self {
+            Self::Dense(engine) => engine.clamp_step_to_max_step(max_step),
+            Self::Sparse(engine) => engine.clamp_step_to_max_step(max_step),
+            Self::Banded(engine) => engine.clamp_step_to_max_step(max_step),
+        }
+    }
+
     pub fn switch_method(
         &mut self,
         config: &Lsode2ProblemConfig,
@@ -1318,6 +1326,18 @@ where
                 .cycle_mut()
                 .state_mut()
                 .set_step_size_rescaled(remaining)
+                .map_err(map_runtime_state_error)?;
+        }
+        Ok(())
+    }
+
+    fn clamp_step_to_max_step(&mut self, max_step: f64) -> Result<(), IvpBackendError> {
+        let step = self.state_snapshot().h;
+        if step.abs() > max_step {
+            self.driver
+                .cycle_mut()
+                .state_mut()
+                .set_step_size_rescaled(step.signum() * max_step)
                 .map_err(map_runtime_state_error)?;
         }
         Ok(())

@@ -2274,7 +2274,9 @@ impl PreparedStiffSolver {
             Self::BackwardEuler(native) => {
                 native.status() == crate::numerical::BE::BeStatus::Failed
             }
-            Self::Lsode2(native) => native.status() == "failed",
+            Self::Lsode2(native) => {
+                native.status() == "failed" || native.last_native_failure_state().is_some()
+            }
             Self::Radau(_) => false,
         };
         if !is_current_failure {
@@ -2298,7 +2300,9 @@ impl PreparedStiffSolver {
             Self::BackwardEuler(native) => {
                 native.status() == crate::numerical::BE::BeStatus::Failed
             }
-            Self::Lsode2(native) => native.status() == "failed",
+            Self::Lsode2(native) => {
+                native.status() == "failed" || native.last_native_failure_state().is_some()
+            }
             Self::Radau(_) => false,
         }
     }
@@ -3708,9 +3712,6 @@ impl StiffPreset {
                 if self.callback_policy.is_some() {
                     unsupported = Some("Backward Euler has no callback scheduling control");
                 }
-                if matches!(self.execution.as_ref(), Some(StiffExecution::Lambdify)) {
-                    unsupported = Some("Backward Euler cannot force Lambdify execution");
-                }
             }
             StiffSolverKind::Lsode2 => {
                 if self.frontend.is_some() {
@@ -3912,10 +3913,14 @@ impl StiffPreset {
         if let Some(execution) = &self.execution {
             match execution {
                 StiffExecution::Lambdify => {
-                    return Err(StiffApiError::UnsupportedCapability {
-                        solver: StiffSolverKind::BackwardEuler,
-                        capability: "forcing Lambdify is unavailable; the native generated-backend resolver may select a registered AOT artifact",
-                    });
+                    // BE's generated-symbolic preparation supports the same
+                    // explicit Lambdify contract as BDF: do not consult a
+                    // prepared resolver or process-isolated handoff, and do
+                    // not allow an AOT fallback to change the requested route.
+                    options.generated_backend_config.resolver = None;
+                    options.generated_backend_config.handoff_path = None;
+                    options.generated_backend_config.build_policy =
+                        SymbolicIvpAotBuildPolicy::UseIfAvailable;
                 }
                 StiffExecution::Aot(generated) => {
                     if generated.build_policy == SymbolicIvpAotBuildPolicy::UseIfAvailable {

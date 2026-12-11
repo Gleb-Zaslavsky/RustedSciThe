@@ -467,6 +467,7 @@ where
             });
             break;
         }
+        engine.clamp_step_to_max_step(config.max_step)?;
         engine.clamp_step_to_t_bound(config.t_bound)?;
         let step_start = engine.state_snapshot();
         let step_start_y = engine.current_solution();
@@ -479,26 +480,24 @@ where
         if let Some(violation) = accepted_state_violation
             .or_else(|| callbacks.and_then(PreparedNativeCallbacks::take_state_bound_violation))
         {
-            if events.is_some()
-                && let Some(hit_time) = violation.estimate_linear_boundary_hit_time_over_interval(
-                    step_start.t,
-                    &step_start_y,
-                    step_start.t + step_start.h,
-                )
-            {
-                let retry_step = hit_time - step_start.t;
-                if retry_step.is_finite()
-                    && retry_step != 0.0
-                    && retry_step.abs() < step_start.h.abs()
-                    && engine.retry_after_state_bound_violation(retry_step).is_ok()
-                {
-                    config.telemetry.record_rejected_step();
-                    if let Some(callbacks) = callbacks {
-                        callbacks.clear_state_bound_violation();
+            if events.is_some() {
+                let hit_time =
+                    violation.estimate_linear_boundary_hit_time(step_start.t, &step_start_y);
+                if let Some(hit_time) = hit_time {
+                    let retry_step = hit_time - step_start.t;
+                    if retry_step.is_finite()
+                        && retry_step != 0.0
+                        && retry_step.abs() < step_start.h.abs()
+                        && engine.retry_after_state_bound_violation(retry_step).is_ok()
+                    {
+                        config.telemetry.record_rejected_step();
+                        if let Some(callbacks) = callbacks {
+                            callbacks.clear_state_bound_violation();
+                        }
+                        attempted_steps += 1;
+                        rejected_steps += 1;
+                        continue;
                     }
-                    attempted_steps += 1;
-                    rejected_steps += 1;
-                    continue;
                 }
             }
             config.telemetry.record_error();

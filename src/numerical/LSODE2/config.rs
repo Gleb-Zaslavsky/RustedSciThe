@@ -72,6 +72,8 @@ pub struct Lsode2NumericProblemOptions {
     pub t0: f64,
     pub y0: DVector<f64>,
     pub t_bound: f64,
+    /// Maximum absolute integration step. Native adaptive growth is clamped
+    /// to this value before each attempted step.
     pub max_step: f64,
     pub rtol: f64,
     pub atol: f64,

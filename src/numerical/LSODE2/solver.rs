@@ -1866,9 +1866,15 @@ impl Lsode2Solver {
             false,
             Some(probe_method),
             cancellation,
-            false,
+            true,
             None,
         )?;
+        // The controller probe is auxiliary work, not the user's solve.
+        // Let terminal events bound the probe safely, then discard its event
+        // occurrences so the real integration starts with fresh event history.
+        if let Some(events) = self.events.as_mut() {
+            events.reset_attempt();
+        }
         Ok(())
     }
 
