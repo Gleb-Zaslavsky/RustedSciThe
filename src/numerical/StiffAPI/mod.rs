@@ -668,6 +668,85 @@ pub enum StiffTelemetryScope {
     SolverLifecycleCumulative,
 }
 
+/// Availability of an opt-in lifecycle metric. An absent measurement is never
+/// encoded as a numeric zero.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StiffLifecycleMetric<T> {
+    Measured(T),
+    NotRequested,
+    Unsupported,
+    NotCollectedYet,
+}
+
+/// Route-native preparation telemetry. Field semantics stay specific to the
+/// selected solver rather than pretending all native backends count the same
+/// internal operation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StiffLifecycleBackendSnapshot {
+    Bdf {
+        generated_backend_preparations: StiffLifecycleMetric<usize>,
+        generated_backend_prepare_ms: StiffLifecycleMetric<f64>,
+    },
+    Radau {
+        frontend_preparations: StiffLifecycleMetric<u64>,
+        preparation_ms: StiffLifecycleMetric<f64>,
+        native_backend_preparations: StiffLifecycleMetric<u64>,
+    },
+    BackwardEuler {
+        generated_backend_preparations: StiffLifecycleMetric<usize>,
+        generated_backend_prepare_ms: StiffLifecycleMetric<f64>,
+    },
+    Lsode2 {
+        callback_backend_preparations: StiffLifecycleMetric<usize>,
+        callback_backend_prepare_ms: StiffLifecycleMetric<f64>,
+        bridge_backend_preparations: StiffLifecycleMetric<usize>,
+        bridge_backend_prepare_ms: StiffLifecycleMetric<f64>,
+    },
+}
+
+/// Preparation lifecycle for one `PreparedStiffSolver`, separate from any
+/// solve attempt. The context count is structural; native values are exposed
+/// with the exact semantics and availability of their owning route.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StiffLifecycleSnapshot {
+    pub solver: StiffSolverKind,
+    pub stiff_context_preparations: StiffLifecycleMetric<usize>,
+    pub backend: StiffLifecycleBackendSnapshot,
+    /// Currently unavailable because native routes do not preserve a common,
+    /// typed reason at each actual backend reconstruction site.
+    pub reprepare_reasons: StiffLifecycleMetric<Vec<StiffBackendPreparationReason>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StiffBackendPreparationReason {
+    InitialPreparation,
+    ExplicitInvalidation,
+    ParameterRebind,
+    SolverRestart,
+}
+
+fn lifecycle_counter<T>(mode: SolverTelemetryMode, value: T) -> StiffLifecycleMetric<T> {
+    if matches!(
+        mode,
+        SolverTelemetryMode::Counters | SolverTelemetryMode::Detailed
+    ) {
+        StiffLifecycleMetric::Measured(value)
+    } else {
+        StiffLifecycleMetric::NotRequested
+    }
+}
+
+fn lifecycle_timing<T>(mode: SolverTelemetryMode, value: T) -> StiffLifecycleMetric<T> {
+    if matches!(
+        mode,
+        SolverTelemetryMode::Timings | SolverTelemetryMode::Detailed
+    ) {
+        StiffLifecycleMetric::Measured(value)
+    } else {
+        StiffLifecycleMetric::NotRequested
+    }
+}
+
 /// Typed failure for an attempt report, preserving native error chains.
 #[derive(Debug)]
 pub enum StiffAttemptError {
@@ -747,6 +826,12 @@ fn cancellation_error_was_observed(error: &StiffCancellationError) -> bool {
 }
 
 impl StiffSegmentSession {
+    /// Return preparation lifecycle facts for the retained solver context.
+    /// These are context-cumulative and separate from any segment attempt.
+    pub fn lifecycle_snapshot(&self) -> StiffLifecycleSnapshot {
+        self.prepared.lifecycle_snapshot()
+    }
+
     /// Takes ownership of a prepared solver and the seed point for its first
     /// segment. The complete parameter vector is retained as the committed
     /// binding until a candidate segment succeeds.
@@ -1267,6 +1352,107 @@ impl PreparedStiffSolver {
                     SolverTelemetryMode::Detailed
                 }
             },
+        }
+    }
+
+    /// Return preparation lifecycle facts separately from attempt reports.
+    /// Native counters retain route-specific meanings; missing measurements
+    /// are represented explicitly and never synthesized as zero.
+    pub fn lifecycle_snapshot(&self) -> StiffLifecycleSnapshot {
+        let mode = self.telemetry_mode();
+        let backend = match self {
+            Self::Bdf(solver) => {
+                let statistics = solver.get_statistics();
+                StiffLifecycleBackendSnapshot::Bdf {
+                    generated_backend_preparations: lifecycle_counter(
+                        mode,
+                        statistics.backend_prepare_calls,
+                    ),
+                    generated_backend_prepare_ms: lifecycle_timing(
+                        mode,
+                        statistics.backend_prepare_ms_total,
+                    ),
+                }
+            }
+            Self::BackwardEuler(solver) => {
+                let statistics = solver.get_statistics();
+                StiffLifecycleBackendSnapshot::BackwardEuler {
+                    generated_backend_preparations: lifecycle_counter(
+                        mode,
+                        statistics.backend_prepare_calls,
+                    ),
+                    generated_backend_prepare_ms: lifecycle_timing(
+                        mode,
+                        statistics.backend_prepare_ms_total,
+                    ),
+                }
+            }
+            Self::Lsode2(solver) => {
+                let statistics = solver.native_statistics();
+                StiffLifecycleBackendSnapshot::Lsode2 {
+                    callback_backend_preparations: lifecycle_counter(
+                        mode,
+                        statistics.backend_prepare_calls,
+                    ),
+                    callback_backend_prepare_ms: lifecycle_timing(
+                        mode,
+                        statistics.backend_prepare_ms_total,
+                    ),
+                    bridge_backend_preparations: lifecycle_counter(
+                        mode,
+                        statistics.bridge_prepare_calls,
+                    ),
+                    bridge_backend_prepare_ms: lifecycle_timing(
+                        mode,
+                        statistics.bridge_prepare_ms_total,
+                    ),
+                }
+            }
+            Self::Radau(prepared) => {
+                let telemetry = prepared.solver.last_solve_telemetry();
+                let frontend_preparations = match mode {
+                    SolverTelemetryMode::Off | SolverTelemetryMode::Timings => {
+                        StiffLifecycleMetric::NotRequested
+                    }
+                    SolverTelemetryMode::Counters | SolverTelemetryMode::Detailed => {
+                        match telemetry {
+                            Some(report) => report
+                                .counters
+                                .get("frontend_preparations")
+                                .copied()
+                                .map(StiffLifecycleMetric::Measured)
+                                .unwrap_or(StiffLifecycleMetric::Unsupported),
+                            None => StiffLifecycleMetric::NotCollectedYet,
+                        }
+                    }
+                };
+                let preparation_ms = match mode {
+                    SolverTelemetryMode::Off | SolverTelemetryMode::Counters => {
+                        StiffLifecycleMetric::NotRequested
+                    }
+                    SolverTelemetryMode::Timings | SolverTelemetryMode::Detailed => match telemetry
+                    {
+                        Some(report) => report
+                            .timings_ms
+                            .get("preparation_ms")
+                            .copied()
+                            .map(StiffLifecycleMetric::Measured)
+                            .unwrap_or(StiffLifecycleMetric::Unsupported),
+                        None => StiffLifecycleMetric::NotCollectedYet,
+                    },
+                };
+                StiffLifecycleBackendSnapshot::Radau {
+                    frontend_preparations,
+                    preparation_ms,
+                    native_backend_preparations: StiffLifecycleMetric::Unsupported,
+                }
+            }
+        };
+        StiffLifecycleSnapshot {
+            solver: self.kind(),
+            stiff_context_preparations: StiffLifecycleMetric::Measured(1),
+            backend,
+            reprepare_reasons: StiffLifecycleMetric::Unsupported,
         }
     }
 

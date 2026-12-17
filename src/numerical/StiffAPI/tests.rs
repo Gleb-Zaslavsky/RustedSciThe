@@ -26,6 +26,51 @@ fn family_types_are_available_from_the_stiff_api_boundary() {
 }
 
 #[test]
+fn lifecycle_snapshot_keeps_off_distinct_from_measured_zero() {
+    let prepared = StiffSolverRequest::Lsode2 {
+        config: lsode2_config(),
+        logging_level: None,
+    }
+    .prepare(None)
+    .unwrap();
+    let snapshot = prepared.lifecycle_snapshot();
+    assert_eq!(snapshot.solver, StiffSolverKind::Lsode2);
+    assert_eq!(
+        snapshot.stiff_context_preparations,
+        StiffLifecycleMetric::Measured(1)
+    );
+    assert_eq!(
+        snapshot.reprepare_reasons,
+        StiffLifecycleMetric::Unsupported
+    );
+    let StiffLifecycleBackendSnapshot::Lsode2 {
+        callback_backend_preparations,
+        callback_backend_prepare_ms,
+        bridge_backend_preparations,
+        bridge_backend_prepare_ms,
+    } = snapshot.backend
+    else {
+        panic!("expected LSODE2 route-native lifecycle data");
+    };
+    assert_eq!(
+        callback_backend_preparations,
+        StiffLifecycleMetric::NotRequested
+    );
+    assert_eq!(
+        callback_backend_prepare_ms,
+        StiffLifecycleMetric::NotRequested
+    );
+    assert_eq!(
+        bridge_backend_preparations,
+        StiffLifecycleMetric::NotRequested
+    );
+    assert_eq!(
+        bridge_backend_prepare_ms,
+        StiffLifecycleMetric::NotRequested
+    );
+}
+
+#[test]
 fn stiff_api_radau_events_survive_parameter_rebind_and_localize_terminal_root() {
     use crate::numerical::Radau::api::{RadauConfig, RadauProblem};
     use crate::numerical::ivp_events::{IvpEventDefinition, IvpEventDirection, IvpEventOptions};
@@ -1585,7 +1630,8 @@ fn transactional_segments_preserve_commit_on_inflight_cancellation_all_routes() 
         1e-10,
     )
     .with_equation_parameters(parameter_names)
-    .with_equation_parameter_values(initial_parameters.clone());
+    .with_equation_parameter_values(initial_parameters.clone())
+    .with_automatic_adams_bdf_controller();
     lsode2.first_step = Some(0.01);
 
     let requests = vec![
@@ -1611,11 +1657,56 @@ fn transactional_segments_preserve_commit_on_inflight_cancellation_all_routes() 
             logging_level: None,
         },
     ];
-    let polls_after_first_accepted_step = [4, 5, 6, 5];
+    let cancellation_poll_fallback = [4, 5, 6, 5];
+    let preset = StiffPreset::default().with_telemetry(SolverTelemetryMode::Detailed);
 
-    for (request, poll) in requests.into_iter().zip(polls_after_first_accepted_step) {
-        let prepared = request.prepare(None).unwrap();
+    for (request, _fallback_poll) in requests.into_iter().zip(cancellation_poll_fallback) {
+        let prepared = request.prepare(Some(&preset)).unwrap();
         let kind = prepared.kind();
+        let lifecycle = prepared.lifecycle_snapshot();
+        assert_eq!(
+            lifecycle.stiff_context_preparations,
+            StiffLifecycleMetric::Measured(1),
+            "{kind:?} context count is structural, not WSS-derived"
+        );
+        assert_eq!(
+            lifecycle.reprepare_reasons,
+            StiffLifecycleMetric::Unsupported,
+            "{kind:?} must not infer a native rebuild reason"
+        );
+        match (&kind, &lifecycle.backend) {
+            (
+                StiffSolverKind::Bdf,
+                StiffLifecycleBackendSnapshot::Bdf {
+                    generated_backend_preparations: StiffLifecycleMetric::Measured(_),
+                    generated_backend_prepare_ms: StiffLifecycleMetric::Measured(_),
+                },
+            )
+            | (
+                StiffSolverKind::BackwardEuler,
+                StiffLifecycleBackendSnapshot::BackwardEuler {
+                    generated_backend_preparations: StiffLifecycleMetric::Measured(_),
+                    generated_backend_prepare_ms: StiffLifecycleMetric::Measured(_),
+                },
+            )
+            | (
+                StiffSolverKind::Lsode2,
+                StiffLifecycleBackendSnapshot::Lsode2 {
+                    callback_backend_preparations: StiffLifecycleMetric::Measured(_),
+                    callback_backend_prepare_ms: StiffLifecycleMetric::Measured(_),
+                    ..
+                },
+            ) => {}
+            (
+                StiffSolverKind::Radau,
+                StiffLifecycleBackendSnapshot::Radau {
+                    frontend_preparations: StiffLifecycleMetric::NotCollectedYet,
+                    preparation_ms: StiffLifecycleMetric::NotCollectedYet,
+                    native_backend_preparations: StiffLifecycleMetric::Unsupported,
+                },
+            ) => {}
+            _ => panic!("{kind:?} lifecycle availability/route mismatch: {lifecycle:?}"),
+        }
         let mut session = StiffSegmentSession::new(
             prepared,
             0.0,
@@ -1623,6 +1714,11 @@ fn transactional_segments_preserve_commit_on_inflight_cancellation_all_routes() 
             initial_parameters.clone(),
         )
         .unwrap();
+        assert_eq!(
+            session.lifecycle_snapshot().stiff_context_preparations,
+            StiffLifecycleMetric::Measured(1),
+            "{kind:?} lifecycle snapshot belongs to the retained context"
+        );
         let first = session.try_advance(0.123, initial_parameters.clone(), None);
         assert!(first.result.is_ok(), "{kind:?}: {:?}", first.result);
         assert_eq!(
@@ -1634,8 +1730,12 @@ fn transactional_segments_preserve_commit_on_inflight_cancellation_all_routes() 
         let published_parameters = session.committed_parameter_values().clone();
 
         let token = CancellationToken::new();
-        token.cancel_on_nth_poll_for_test(poll);
-        let cancelled = session.try_advance(0.223, DVector::from_element(1, 2.0), Some(token));
+        #[cfg(debug_assertions)]
+        token.debug_test_cancel_after_accepted_steps(1);
+        #[cfg(not(debug_assertions))]
+        token.cancel_on_nth_poll_for_test(_fallback_poll);
+        let cancelled =
+            session.try_advance(0.223, DVector::from_element(1, 2.0), Some(token.clone()));
         assert!(
             matches!(cancelled.result, Err(StiffAttemptError::Cancelled(_))),
             "{kind:?}: {:?}",
@@ -1646,6 +1746,18 @@ fn transactional_segments_preserve_commit_on_inflight_cancellation_all_routes() 
             StiffCancellationDisposition::ObservedBySolver,
             "{kind:?}"
         );
+        assert_eq!(
+            session.lifecycle_snapshot().stiff_context_preparations,
+            StiffLifecycleMetric::Measured(1),
+            "{kind:?} lifecycle data must stay context-scoped"
+        );
+        #[cfg(debug_assertions)]
+        assert_eq!(token.debug_test_accepted_steps_observed(), 1, "{kind:?}");
+        let telemetry = cancelled
+            .telemetry
+            .as_ref()
+            .expect("detailed telemetry belongs to the cancelled attempt");
+        assert_eq!(telemetry.solve_id, cancelled.solve_id, "{kind:?}");
         let partial = cancelled
             .partial_trajectory
             .as_ref()
@@ -1661,6 +1773,7 @@ fn transactional_segments_preserve_commit_on_inflight_cancellation_all_routes() 
 
         let retry = session.retry_committed(0.223, None);
         assert!(retry.result.is_ok(), "{kind:?}: {:?}", retry.result);
+        assert_ne!(retry.solve_id, cancelled.solve_id, "{kind:?}");
         assert_eq!(
             retry.termination,
             Some(StiffAttemptTermination::TimeBoundReached),

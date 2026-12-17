@@ -604,6 +604,10 @@ where
                         factor_invalidated,
                         jacobian_refreshed: recompute_jac,
                     });
+                    #[cfg(debug_assertions)]
+                    if let Some(cancellation) = cancellation {
+                        cancellation.debug_test_note_accepted_native_step();
+                    }
                     if cancellation.is_some_and(CancellationToken::is_cancelled) {
                         return Err(cancelled_error(&state));
                     }

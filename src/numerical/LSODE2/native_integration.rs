@@ -171,6 +171,7 @@ where
         None,
         next_method_policy,
         None,
+        false,
     )
 }
 
@@ -181,6 +182,7 @@ pub(crate) fn run_native_integration_for_method_with_policy_and_optional_callbac
     callbacks: Option<&PreparedNativeCallbacks>,
     next_method_policy: F,
     cancellation: Option<&CancellationToken>,
+    primary_solve: bool,
 ) -> Result<Lsode2NativeIntegrationOutcome, IvpBackendError>
 where
     F: FnMut(
@@ -196,6 +198,7 @@ where
         next_method_policy,
         cancellation,
         None,
+        primary_solve,
     )
 }
 
@@ -207,6 +210,7 @@ pub(crate) fn run_native_integration_for_method_with_policy_optional_callbacks_a
     next_method_policy: F,
     cancellation: Option<&CancellationToken>,
     events: Option<&mut IvpEventMonitor>,
+    primary_solve: bool,
 ) -> Result<Lsode2NativeIntegrationOutcome, IvpBackendError>
 where
     F: FnMut(
@@ -223,6 +227,7 @@ where
         cancellation,
         events,
         None,
+        primary_solve,
     )
 }
 
@@ -237,6 +242,7 @@ pub(crate) fn run_native_integration_for_method_with_policy_optional_callbacks_e
     cancellation: Option<&CancellationToken>,
     mut events: Option<&mut IvpEventMonitor>,
     sample_grid: Option<&SampleGrid>,
+    primary_solve: bool,
 ) -> Result<Lsode2NativeIntegrationOutcome, IvpBackendError>
 where
     F: FnMut(
@@ -253,6 +259,7 @@ where
         cancellation,
         events,
         sample_grid,
+        primary_solve,
     )
 }
 
@@ -271,6 +278,7 @@ pub(crate) fn run_native_integration_for_method_with_prepared_callbacks(
         None,
         None,
         None,
+        false,
     )
 }
 
@@ -283,6 +291,7 @@ fn run_native_integration_for_method_with_policy_and_callbacks<F>(
     cancellation: Option<&CancellationToken>,
     mut events: Option<&mut IvpEventMonitor>,
     sample_grid: Option<&SampleGrid>,
+    primary_solve: bool,
 ) -> Result<Lsode2NativeIntegrationOutcome, IvpBackendError>
 where
     F: FnMut(
@@ -544,6 +553,11 @@ where
             let accepted_y = engine.current_solution();
             accepted_t_history.push(state.t);
             accepted_y_history.push(accepted_y.clone());
+
+            #[cfg(debug_assertions)]
+            if primary_solve && let Some(cancellation) = cancellation {
+                cancellation.debug_test_note_accepted_native_step();
+            }
 
             if let Some(history) = dense_history.as_mut() {
                 engine.record_last_accepted_dense_segment(history, state.t);
@@ -946,6 +960,7 @@ mod tests {
             },
             None,
             Some(&mut events),
+            false,
         )
         .expect("native integration should cross the event after handoff");
 

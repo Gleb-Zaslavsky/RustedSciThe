@@ -2608,6 +2608,13 @@ impl ODEsolver {
                     .record_last_accepted_dense_segment(history);
             }
 
+            #[cfg(debug_assertions)]
+            if self.Solver_instance.t != previous_time
+                && let Some(cancellation) = cancellation
+            {
+                cancellation.debug_test_note_accepted_native_step();
+            }
+
             if cancellation.is_some_and(CancellationToken::is_cancelled) {
                 if let Err(error) = self.collect_native_samples_for_last_step(
                     &mut sample_index,

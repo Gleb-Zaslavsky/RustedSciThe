@@ -51,6 +51,36 @@ occurrences/termination и diagnostic-only partial trajectory. Для LSODE2
 конкретной попытки. Уже отменённый token возвращает `CancelledBeforeStart` до
 применения candidate `y0` и параметров.
 
+Для детерминированных cancellation gates downstream Debug-тесты могут
+использовать скрытый hook
+`CancellationToken::debug_test_cancel_after_accepted_steps(n)`. Он запросит
+отмену на checkpoint после принятого шага основного solve; предварительные
+controller probes LSODE2 не учитываются. Hook, его состояние и точки вызова
+полностью компилируются вне сборки, если `debug_assertions` выключен:
+
+```rust,ignore
+let token = CancellationToken::new();
+token.debug_test_cancel_after_accepted_steps(1);
+let attempt = prepared.try_solve_with_report(Some(token.clone()));
+assert!(matches!(attempt.result, Err(StiffAttemptError::Cancelled(_))));
+assert_eq!(token.debug_test_accepted_steps_observed(), 1);
+assert!(attempt.partial_trajectory.as_ref().is_some_and(|p|
+    p.accepted_steps.unwrap_or_default() >= 1));
+```
+
+`PreparedStiffSolver::lifecycle_snapshot()` сообщает подготовку отдельно от
+telemetry конкретной попытки. `stiff_context_preparations` — структурное число
+StiffAPI-контекстов в этом snapshot; `backend` сохраняет native-названия и
+области счётчиков выбранного маршрута. `StiffLifecycleMetric` различает
+`Measured(value)`, `NotRequested`, `Unsupported` и `NotCollectedYet`.
+Последнее, например, означает, что Radau telemetry запрошена, но solve ещё не
+создал отчёт. `reprepare_reasons` пока имеет статус `Unsupported`: native
+маршруты не сохраняют типизированную причину в каждой точке пересоздания
+backend-а, поэтому StiffAPI не выводит её из счётчиков. Lifecycle snapshot
+относится к контексту/жизненному циклу; метрики конкретной попытки остаются в
+attempt report. При telemetry `Off` native counters и timings помечаются
+`NotRequested`.
+
 ## Выбор маршрута и запуск
 
 `StiffSolverRequest` хранит типизированную конфигурацию выбранного солвера.

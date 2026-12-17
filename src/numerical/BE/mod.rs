@@ -1752,6 +1752,10 @@ impl BE {
             //   info("\n iteration: {}", i);
             //if i == 100 {panic!()}
             step_count += 1;
+            #[cfg(debug_assertions)]
+            if accepted_step && let Some(cancellation) = cancellation {
+                cancellation.debug_test_note_accepted_native_step();
+            }
             if accepted_step && cancellation.is_some_and(CancellationToken::is_cancelled) {
                 let elapsed = if TIMINGS {
                     start.map(|started| started.elapsed())

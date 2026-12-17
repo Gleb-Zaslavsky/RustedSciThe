@@ -60,6 +60,34 @@ endpoint as diagnostic state; an event inside that step is not published. A
 terminal event is reported only when cancellation was not observed at that
 checkpoint.
 
+For deterministic downstream cancellation gates, Debug builds expose the
+`#[doc(hidden)]` `CancellationToken::debug_test_cancel_after_accepted_steps(n)`
+hook. It requests cancellation at the accepted-step checkpoint of the primary
+solve; LSODE2 controller probes do not count. The hook, its state and its
+call-sites are all compiled out when `debug_assertions` is disabled:
+
+```rust,ignore
+let token = CancellationToken::new();
+token.debug_test_cancel_after_accepted_steps(1);
+let attempt = prepared.try_solve_with_report(Some(token.clone()));
+assert!(matches!(attempt.result, Err(StiffAttemptError::Cancelled(_))));
+assert_eq!(token.debug_test_accepted_steps_observed(), 1);
+assert!(attempt.partial_trajectory.as_ref().is_some_and(|p|
+    p.accepted_steps.unwrap_or_default() >= 1));
+```
+
+`PreparedStiffSolver::lifecycle_snapshot()` reports preparation separately from
+attempt telemetry. `StiffLifecycleSnapshot::stiff_context_preparations` is the
+structural count for this prepared StiffAPI context; `backend` retains each
+route's native field names and scopes. Values use `StiffLifecycleMetric`:
+`Measured(value)`, `NotRequested`, `Unsupported`, or `NotCollectedYet`. The last
+state applies, for example, when Radau telemetry was requested but no solve has
+yet produced its report. `reprepare_reasons` is currently `Unsupported`: native
+routes do not consistently record a typed cause at each backend rebuild site,
+so StiffAPI does not infer one from counters. Lifecycle snapshots are
+cumulative/context-scoped; use the attempt report for attempt-scoped telemetry.
+With telemetry `Off`, native counters and timings are marked `NotRequested`.
+
 ## Hard State Bounds
 
 All four production routes accept the same per-component hard bounds through

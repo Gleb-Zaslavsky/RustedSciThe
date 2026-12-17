@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 use std::sync::OnceLock;
-#[cfg(test)]
+#[cfg(any(test, debug_assertions))]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -20,6 +20,10 @@ pub struct CancellationToken {
     test_cancel_on_poll: Arc<AtomicUsize>,
     #[cfg(test)]
     test_poll_count: Arc<AtomicUsize>,
+    #[cfg(debug_assertions)]
+    debug_test_cancel_after_accepted_steps: Arc<AtomicUsize>,
+    #[cfg(debug_assertions)]
+    debug_test_accepted_steps: Arc<AtomicUsize>,
 }
 
 impl CancellationToken {
@@ -52,6 +56,45 @@ impl CancellationToken {
     /// Reading this metadata is intended for reports, not solver checkpoints.
     pub fn requested_at(&self) -> Option<Instant> {
         self.requested_at.get().copied()
+    }
+
+    /// Cancel deterministically after this many accepted native steps.
+    ///
+    /// This test-only hook is available to downstream Debug tests. It is
+    /// absent from Release builds, including its storage and solver callsites.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn debug_test_cancel_after_accepted_steps(&self, steps: usize) {
+        assert!(
+            steps > 0,
+            "accepted-step cancellation target must be positive"
+        );
+        self.debug_test_cancel_after_accepted_steps
+            .store(steps, Ordering::Relaxed);
+    }
+
+    /// Number of accepted-step checkpoints observed by the debug test hook.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn debug_test_accepted_steps_observed(&self) -> usize {
+        self.debug_test_accepted_steps.load(Ordering::Relaxed)
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn debug_test_note_accepted_native_step(&self) {
+        let target = self
+            .debug_test_cancel_after_accepted_steps
+            .load(Ordering::Relaxed);
+        if target == 0 {
+            return;
+        }
+        let observed = self
+            .debug_test_accepted_steps
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        if observed == target {
+            self.cancel();
+        }
     }
 
     #[cfg(test)]

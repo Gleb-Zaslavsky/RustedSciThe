@@ -1084,6 +1084,7 @@ impl Lsode2Solver {
                             cancellation,
                             true,
                             self.sample_grid.clone(),
+                            true,
                         )?
                     } else {
                         let native_method = native_method_for_decision(&decision);
@@ -1094,6 +1095,7 @@ impl Lsode2Solver {
                             cancellation,
                             true,
                             self.sample_grid.clone(),
+                            true,
                         )?
                     };
                 if let Some(solve_summary) = maybe_solve_summary {
@@ -1183,6 +1185,7 @@ impl Lsode2Solver {
                     cancellation,
                     false,
                     None,
+                    false,
                 )?;
                 self.native_integration_preview = preview.clone();
                 self.native_step_probe = preview
@@ -1547,6 +1550,7 @@ impl Lsode2Solver {
             None,
             false,
             None,
+            false,
         )
     }
 
@@ -1558,6 +1562,7 @@ impl Lsode2Solver {
         cancellation: Option<&CancellationToken>,
         include_events: bool,
         sample_grid: Option<SampleGrid>,
+        primary_solve: bool,
     ) -> Result<Option<Lsode2NativeIntegrationSummary>, Lsode2Error> {
         let lsoda_probe_flow_enabled = self.lsoda_probe_flow_enabled();
         let decision = if record_decision {
@@ -1643,6 +1648,7 @@ impl Lsode2Solver {
                 cancellation,
                 events,
                 sample_grid.as_ref(),
+                primary_solve,
             )
             .map_err(Lsode2Error::from)?
         } else {
@@ -1656,6 +1662,7 @@ impl Lsode2Solver {
                 cancellation,
                 events,
                 sample_grid.as_ref(),
+                primary_solve,
             )
             .map_err(Lsode2Error::from)?
         };
@@ -1868,6 +1875,7 @@ impl Lsode2Solver {
             cancellation,
             true,
             None,
+            false,
         )?;
         // The controller probe is auxiliary work, not the user's solve.
         // Let terminal events bound the probe safely, then discard its event
@@ -2585,6 +2593,7 @@ mod tests {
                     None
                 },
                 Some(&token),
+                false,
             )
             .expect("cooperative cancellation is a normal partial outcome");
 
