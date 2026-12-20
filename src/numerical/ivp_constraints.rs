@@ -124,20 +124,12 @@ impl IvpStateBoundViolation {
     /// the event monitor determines that from the next accepted native segment
     /// and its interpolation policy. No state is projected and no callback is
     /// evaluated here.
-    pub(crate) fn estimate_linear_boundary_hit_time(
+    pub(crate) fn estimate_linear_boundary_hit_offset(
         self,
         start_time: f64,
         start_state: &[f64],
     ) -> Option<f64> {
-        self.estimate_linear_boundary_hit_time_over_interval(start_time, start_state, self.time)
-    }
-
-    pub(crate) fn estimate_linear_boundary_hit_time_over_interval(
-        self,
-        start_time: f64,
-        start_state: &[f64],
-        trial_time: f64,
-    ) -> Option<f64> {
+        let trial_time = self.time;
         let component = self.component;
         let start_value = *start_state.get(component)?;
         let boundary = if self.upper.is_some_and(|upper| self.value > upper) {
@@ -163,14 +155,31 @@ impl IvpStateBoundViolation {
         if !fraction.is_finite() || !(0.0..1.0).contains(&fraction) {
             return None;
         }
-        let hit_time = start_time + time_delta * fraction;
-        if !hit_time.is_finite()
-            || (time_delta > 0.0 && !(start_time < hit_time && hit_time < trial_time))
-            || (time_delta < 0.0 && !(start_time > hit_time && hit_time > trial_time))
-        {
+        // Keep the retry relative to the accepted point. If converting the
+        // offset back to an absolute time rounds to the rejected endpoint,
+        // retreat by one representable time value so the retry is genuinely
+        // interior and cannot re-evaluate RHS beyond a strict bound.
+        let mut hit_offset = time_delta * fraction;
+        let mut hit_time = start_time + hit_offset;
+        let hit_is_interior = |time: f64| {
+            if time_delta > 0.0 {
+                time > start_time && time < trial_time
+            } else {
+                time < start_time && time > trial_time
+            }
+        };
+        if !hit_is_interior(hit_time) {
+            hit_time = if time_delta > 0.0 {
+                trial_time.next_down()
+            } else {
+                trial_time.next_up()
+            };
+            hit_offset = hit_time - start_time;
+        }
+        if !hit_offset.is_finite() || hit_offset == 0.0 || !hit_is_interior(hit_time) {
             return None;
         }
-        Some(hit_time)
+        Some(hit_offset)
     }
 }
 
@@ -245,5 +254,17 @@ mod tests {
 
         let bounded = IvpStateBounds::try_new(vec![Some(0.0)], vec![None]).unwrap();
         assert!(!bounded.is_unbounded());
+    }
+
+    #[test]
+    fn boundary_retry_offset_survives_large_absolute_time_origin() {
+        let bounds = IvpStateBounds::try_new(vec![Some(0.0)], vec![Some(1.0)]).unwrap();
+        let violation = bounds.violation(1003.6, &[1.000000000000006]).unwrap();
+        let offset = violation
+            .estimate_linear_boundary_hit_offset(1003.2, &[0.9])
+            .expect("interior boundary fraction should remain representable as a step offset");
+        assert!(offset > 0.0);
+        assert!(offset < 0.4);
+        assert!(1003.2 + offset < violation.time());
     }
 }

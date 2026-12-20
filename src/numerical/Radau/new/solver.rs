@@ -688,12 +688,12 @@ where
                     });
                 }
                 Err(RadauError::StateBoundViolation(violation)) if events.is_some() => {
-                    let Some(hit_time) =
-                        violation.estimate_linear_boundary_hit_time(state.t, &state.y)
+                    let Some(hit_offset) =
+                        violation.estimate_linear_boundary_hit_offset(state.t, &state.y)
                     else {
                         return Err(RadauError::StateBoundViolation(violation));
                     };
-                    let next_h_abs = (hit_time - state.t).abs();
+                    let next_h_abs = hit_offset.abs();
                     retries += 1;
                     state.rejected_steps += 1;
                     runner.record_step(false);

@@ -107,6 +107,12 @@ pub enum IvpBackendError {
     InvalidArgumentSchema { message: String },
     /// High-level generated-backend orchestration failed.
     GeneratedBackendFailure { message: String },
+    /// A native numerical controller rejected an internal scale or state.
+    /// This is distinct from callback generation/preparation failure.
+    NativeNumericalFailure {
+        stage: IvpNativeNumericalStage,
+        cause: IvpNativeNumericalCause,
+    },
     /// The requested AOT artifact does not exist in the selected cache.
     AotArtifactMissing { message: String },
     /// The cache contains a prepared state, but no compiled artifact is ready.
@@ -181,6 +187,35 @@ pub enum IvpBackendError {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IvpNativeNumericalStage {
+    ErrorWeightConstruction,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum IvpNativeNumericalCause {
+    InvalidErrorWeight { index: usize, value: f64 },
+}
+
+impl PartialEq for IvpNativeNumericalCause {
+    fn eq(&self, other: &Self) -> bool {
+        match (*self, *other) {
+            (
+                Self::InvalidErrorWeight {
+                    index: left_index,
+                    value: left_value,
+                },
+                Self::InvalidErrorWeight {
+                    index: right_index,
+                    value: right_value,
+                },
+            ) => left_index == right_index && left_value.to_bits() == right_value.to_bits(),
+        }
+    }
+}
+
+impl Eq for IvpNativeNumericalCause {}
+
 impl fmt::Display for IvpBackendError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -201,6 +236,9 @@ impl fmt::Display for IvpBackendError {
             }
             Self::InvalidArgumentSchema { message } => write!(f, "{message}"),
             Self::GeneratedBackendFailure { message } => write!(f, "{message}"),
+            Self::NativeNumericalFailure { stage, cause } => {
+                write!(f, "native IVP numerical failure at {stage:?}: {cause:?}")
+            }
             Self::AotArtifactMissing { message } => write!(f, "{message}"),
             Self::AotArtifactNotBuilt { message } => write!(f, "{message}"),
             Self::AotRuntimeUnavailable { message } => write!(f, "{message}"),

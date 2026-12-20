@@ -140,6 +140,27 @@ pub enum BdfStepError {
     StateBoundViolation(IvpStateBoundViolation),
 }
 
+/// Stage at which a bounded BDF trial first crossed a configured hard bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BdfBoundFailureStage {
+    Predictor,
+    NewtonCandidate,
+}
+
+/// Detailed-only snapshot of the latest rejected bounded BDF step. Trial
+/// states are copied only when detailed diagnostics were explicitly enabled
+/// by the owning API.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BdfBoundFailureDiagnostic {
+    pub stage: BdfBoundFailureStage,
+    pub accepted_time: f64,
+    pub accepted_state: Vec<f64>,
+    pub predictor_time: f64,
+    pub predictor_state: Vec<f64>,
+    pub newton_candidate_state: Option<Vec<f64>>,
+    pub violation: IvpStateBoundViolation,
+}
+
 /// Failure to evaluate the Nordsieck continuous extension on the last
 /// accepted BDF interval.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1314,6 +1335,9 @@ pub struct BDF {
     state_bounds: Option<IvpStateBounds>,
     pub(crate) boundary_event_trial_time: Option<f64>,
     pub(crate) boundary_event_trial_state: Vec<f64>,
+    pub(crate) boundary_event_trial_stage: Option<BdfBoundFailureStage>,
+    pub(crate) boundary_event_predictor_state: Vec<f64>,
+    collect_bound_failure_diagnostics: bool,
     pub(crate) boundary_event_start_time: Option<f64>,
     pub(crate) boundary_event_start_state: Vec<f64>,
 }
@@ -1444,6 +1468,9 @@ impl BDF {
             t_old: None,
             boundary_event_trial_time: None,
             boundary_event_trial_state: Vec::new(),
+            boundary_event_trial_stage: None,
+            boundary_event_predictor_state: Vec::new(),
+            collect_bound_failure_diagnostics: false,
             boundary_event_start_time: None,
             boundary_event_start_state: Vec::new(),
         }
@@ -1664,6 +1691,18 @@ impl BDF {
         } else {
             self.operation_timing_scopes = BdfTimingScopes::default();
             self.linear_solve_time_ms = Some(Rc::new(Cell::new(0.0)));
+        }
+    }
+
+    /// Enables failure-only state copies for detailed hard-bound diagnostics.
+    /// No trial vectors are copied while this is disabled.
+    pub fn set_bound_failure_diagnostics_enabled(&mut self, enabled: bool) {
+        self.collect_bound_failure_diagnostics = enabled;
+        if enabled {
+            self.boundary_event_predictor_state.resize(self.n, 0.0);
+        } else {
+            self.boundary_event_predictor_state.clear();
+            self.boundary_event_trial_stage = None;
         }
     }
 
@@ -2433,9 +2472,13 @@ impl BDF {
         let t = self.t;
         self.boundary_event_trial_time = None;
         self.boundary_event_start_time = None;
-        if boundary_event_retry {
+        self.boundary_event_trial_stage = None;
+        if boundary_event_retry || self.collect_bound_failure_diagnostics {
             self.boundary_event_trial_state.resize(self.n, 0.0);
             self.boundary_event_start_state.resize(self.n, 0.0);
+            if self.collect_bound_failure_diagnostics {
+                self.boundary_event_predictor_state.resize(self.n, 0.0);
+            }
         }
         if !t.is_finite() || !self.h_abs.is_finite() || self.h_abs <= 0.0 {
             return (false, Some(BdfStepError::InvalidStepSize));
@@ -2544,6 +2587,17 @@ impl BDF {
                 .as_ref()
                 .and_then(|bounds| bounds.violation(t_new, y_predict.as_slice()))
             {
+                if self.collect_bound_failure_diagnostics {
+                    self.boundary_event_trial_time = Some(t_new);
+                    self.boundary_event_trial_state
+                        .copy_from_slice(y_predict.as_slice());
+                    self.boundary_event_start_time = Some(t);
+                    self.boundary_event_start_state
+                        .copy_from_slice(self.y.as_slice());
+                    self.boundary_event_trial_stage = Some(BdfBoundFailureStage::Predictor);
+                    self.boundary_event_predictor_state
+                        .copy_from_slice(y_predict.as_slice());
+                }
                 if boundary_event_retry {
                     boundary_event_retries = boundary_event_retries.saturating_add(1);
                     if boundary_event_retries >= MAX_BOUNDARY_EVENT_RETRIES {
@@ -2553,14 +2607,15 @@ impl BDF {
                         self.boundary_event_start_time = Some(t);
                         self.boundary_event_start_state
                             .copy_from_slice(self.y.as_slice());
+                        self.boundary_event_trial_stage = Some(BdfBoundFailureStage::Predictor);
                         return (false, Some(BdfStepError::StateBoundViolation(violation)));
                     }
                 }
                 if boundary_event_retry
-                    && let Some(hit_time) =
-                        violation.estimate_linear_boundary_hit_time(t, self.y.as_slice())
+                    && let Some(hit_offset) =
+                        violation.estimate_linear_boundary_hit_offset(t, self.y.as_slice())
                 {
-                    let hit_h = (hit_time - t).abs();
+                    let hit_h = hit_offset.abs();
                     let attempted_h = (t_new - t).abs();
                     let factor = hit_h / attempted_h;
                     if hit_h.is_finite() && hit_h > 0.0 && hit_h < attempted_h {
@@ -2645,24 +2700,37 @@ impl BDF {
                     &mut self.operation_timing_scopes,
                     &mut newton_workspace,
                     self.state_bounds.as_ref(),
-                    boundary_event_retry.then_some(self.boundary_event_trial_state.as_mut_slice()),
+                    (boundary_event_retry || self.collect_bound_failure_diagnostics)
+                        .then_some(self.boundary_event_trial_state.as_mut_slice()),
                 ) {
                     Ok(result) => result,
                     Err(BdfStepError::StateBoundViolation(violation)) if boundary_event_retry => {
+                        if self.collect_bound_failure_diagnostics {
+                            self.boundary_event_trial_time = Some(t_new);
+                            self.boundary_event_start_time = Some(t);
+                            self.boundary_event_start_state
+                                .copy_from_slice(self.y.as_slice());
+                            self.boundary_event_trial_stage =
+                                Some(BdfBoundFailureStage::NewtonCandidate);
+                            self.boundary_event_predictor_state
+                                .copy_from_slice(y_predict.as_slice());
+                        }
                         boundary_event_retries = boundary_event_retries.saturating_add(1);
                         if boundary_event_retries >= MAX_BOUNDARY_EVENT_RETRIES {
                             self.boundary_event_trial_time = Some(t_new);
                             self.boundary_event_start_time = Some(t);
                             self.boundary_event_start_state
                                 .copy_from_slice(self.y.as_slice());
+                            self.boundary_event_trial_stage =
+                                Some(BdfBoundFailureStage::NewtonCandidate);
                             return (false, Some(BdfStepError::StateBoundViolation(violation)));
                         }
-                        let Some(hit_time) =
-                            violation.estimate_linear_boundary_hit_time(t, self.y.as_slice())
+                        let Some(hit_offset) =
+                            violation.estimate_linear_boundary_hit_offset(t, self.y.as_slice())
                         else {
                             return (false, Some(BdfStepError::StateBoundViolation(violation)));
                         };
-                        let hit_h = (hit_time - t).abs();
+                        let hit_h = hit_offset.abs();
                         let attempted_h = (t_new - t).abs();
                         let factor = hit_h / attempted_h;
                         if !hit_h.is_finite() || hit_h <= 0.0 || hit_h >= attempted_h {

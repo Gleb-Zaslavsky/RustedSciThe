@@ -490,10 +490,9 @@ where
             .or_else(|| callbacks.and_then(PreparedNativeCallbacks::take_state_bound_violation))
         {
             if events.is_some() {
-                let hit_time =
-                    violation.estimate_linear_boundary_hit_time(step_start.t, &step_start_y);
-                if let Some(hit_time) = hit_time {
-                    let retry_step = hit_time - step_start.t;
+                let hit_offset =
+                    violation.estimate_linear_boundary_hit_offset(step_start.t, &step_start_y);
+                if let Some(retry_step) = hit_offset {
                     if retry_step.is_finite()
                         && retry_step != 0.0
                         && retry_step.abs() < step_start.h.abs()

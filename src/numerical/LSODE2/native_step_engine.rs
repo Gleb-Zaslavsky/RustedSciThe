@@ -1890,28 +1890,55 @@ fn map_error_control_error(err: super::error_control::Lsode2ErrorControlError) -
 }
 
 fn map_correction_error(err: super::correction::Lsode2CorrectionError) -> IvpBackendError {
-    IvpBackendError::GeneratedBackendFailure {
-        message: err.to_string(),
+    match err {
+        super::correction::Lsode2CorrectionError::History(error) => map_history_error(error),
+        other => IvpBackendError::GeneratedBackendFailure {
+            message: other.to_string(),
+        },
     }
 }
 
 fn map_history_error(err: super::history::Lsode2HistoryError) -> IvpBackendError {
-    IvpBackendError::GeneratedBackendFailure {
-        message: err.to_string(),
+    match err {
+        super::history::Lsode2HistoryError::InvalidErrorWeight { index, value } => {
+            IvpBackendError::NativeNumericalFailure {
+                stage:
+                    crate::symbolic::symbolic_ivp::IvpNativeNumericalStage::ErrorWeightConstruction,
+                cause: crate::symbolic::symbolic_ivp::IvpNativeNumericalCause::InvalidErrorWeight {
+                    index,
+                    value,
+                },
+            }
+        }
+        other => IvpBackendError::GeneratedBackendFailure {
+            message: other.to_string(),
+        },
     }
 }
 
 fn map_step_cycle_error(err: super::step_cycle::Lsode2StepCycleError) -> IvpBackendError {
-    IvpBackendError::GeneratedBackendFailure {
-        message: err.to_string(),
+    match err {
+        super::step_cycle::Lsode2StepCycleError::History(error) => map_history_error(error),
+        super::step_cycle::Lsode2StepCycleError::Correction(error) => map_correction_error(error),
+        other => IvpBackendError::GeneratedBackendFailure {
+            message: other.to_string(),
+        },
     }
 }
 
 fn map_nonlinear_driver_error(
     err: super::nonlinear_driver::Lsode2NonlinearDriverError,
 ) -> IvpBackendError {
-    IvpBackendError::GeneratedBackendFailure {
-        message: err.to_string(),
+    match err {
+        super::nonlinear_driver::Lsode2NonlinearDriverError::StepCycle(error) => {
+            map_step_cycle_error(error)
+        }
+        super::nonlinear_driver::Lsode2NonlinearDriverError::Correction(error) => {
+            map_correction_error(error)
+        }
+        other => IvpBackendError::GeneratedBackendFailure {
+            message: other.to_string(),
+        },
     }
 }
 
@@ -2786,5 +2813,38 @@ mod tests {
             (bdf_q3 - adams_q3).abs() > 1.0e-12,
             "BDF and Adams EL(1) should differ at q=3: bdf={bdf_q3:e}, adams={adams_q3:e}"
         );
+    }
+
+    #[test]
+    fn invalid_error_weight_remains_typed_through_native_error_mapping() {
+        use crate::symbolic::symbolic_ivp::{
+            IvpBackendError, IvpNativeNumericalCause, IvpNativeNumericalStage,
+        };
+
+        let history_error = super::super::history::Lsode2HistoryError::InvalidErrorWeight {
+            index: 0,
+            value: f64::NAN,
+        };
+        let mapped = map_history_error(history_error.clone());
+        assert!(matches!(
+            mapped,
+            IvpBackendError::NativeNumericalFailure {
+                stage: IvpNativeNumericalStage::ErrorWeightConstruction,
+                cause: IvpNativeNumericalCause::InvalidErrorWeight { index: 0, value }
+            } if value.is_nan()
+        ));
+
+        let nested = map_nonlinear_driver_error(
+            super::super::nonlinear_driver::Lsode2NonlinearDriverError::StepCycle(
+                super::super::step_cycle::Lsode2StepCycleError::History(history_error),
+            ),
+        );
+        assert!(matches!(
+            nested,
+            IvpBackendError::NativeNumericalFailure {
+                stage: IvpNativeNumericalStage::ErrorWeightConstruction,
+                cause: IvpNativeNumericalCause::InvalidErrorWeight { index: 0, value }
+            } if value.is_nan()
+        ));
     }
 }

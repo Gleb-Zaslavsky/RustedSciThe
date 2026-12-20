@@ -454,6 +454,218 @@ fn terminal_event_on_hard_upper_bound_localizes_before_rhs_crosses_bound() {
 }
 
 #[test]
+fn bdf_terminal_event_localizes_before_bound_at_shifted_time_origin() {
+    use crate::numerical::ivp_events::{IvpEventDefinition, IvpEventDirection, IvpEventOptions};
+
+    let request = StiffSolverRequest::Bdf {
+        options: BdfSolverOptions::for_bdf(
+            vec![Expr::parse_expression("0.25")],
+            vec!["y".into()],
+            "t".into(),
+            1000.0,
+            DVector::from_element(1, 0.1),
+            1004.2,
+            0.1,
+            1e-8,
+            1e-10,
+            None,
+            false,
+            None,
+        ),
+    };
+    let bounds = IvpStateBounds::try_new(vec![Some(0.0)], vec![Some(1.0)]).unwrap();
+    let mut prepared = request.prepare_with_state_bounds(None, bounds).unwrap();
+    prepared
+        .try_set_events(
+            vec![IvpEventDefinition::new(
+                "threshold",
+                Expr::parse_expression("y-0.9"),
+                IvpEventDirection::Rising,
+                true,
+            )],
+            IvpEventOptions::try_new(1e-10, 100, 1).unwrap(),
+        )
+        .unwrap();
+
+    let attempt = prepared.try_solve_with_events_report(None);
+    assert!(attempt.report.result.is_ok(), "{:?}", attempt.report.result);
+    assert_eq!(
+        attempt.termination,
+        Some(StiffAttemptTermination::TerminalEvent)
+    );
+    let occurrence = attempt.event_occurrences.unwrap().remove(0);
+    assert!((occurrence.time - 1003.2).abs() <= 2e-8, "{occurrence:?}");
+    assert!((occurrence.state[0] - 0.9).abs() <= 1e-10, "{occurrence:?}");
+    let trajectory = prepared.trajectory_view().unwrap();
+    assert!((trajectory.axis[trajectory.axis.len() - 1] - occurrence.time).abs() <= 1e-12);
+    assert!((trajectory.values[(trajectory.values.nrows() - 1, 0)] - 0.9).abs() <= 1e-10);
+}
+
+#[test]
+fn bdf_pte_ramp_large_step_reaches_terminal_event_without_bound_failure() {
+    use crate::numerical::BDF::BDF_api::BdfTelemetryMode;
+    use crate::numerical::ivp_events::{IvpEventDefinition, IvpEventDirection, IvpEventOptions};
+
+    let rhs = Expr::parse_expression(
+        "8.62326986869796734e22*exp(-2.66053664205180132e5/(8.314*(298.15+(1.0/60.0)*t)))*alpha^1.1732470964151315*(1-alpha)^0.3868530962757617",
+    );
+    let options = BdfSolverOptions::for_bdf(
+        vec![rhs.clone()],
+        vec!["alpha".into()],
+        "t".into(),
+        0.0,
+        DVector::from_element(1, 0.001),
+        34500.0,
+        34500.0,
+        1e-8,
+        1e-10,
+        None,
+        false,
+        None,
+    )
+    .with_telemetry_mode(BdfTelemetryMode::Detailed);
+    let bounds = IvpStateBounds::try_new(vec![Some(0.0)], vec![Some(1.0)]).unwrap();
+    let event_options = IvpEventOptions::try_new(1e-10, 100, 1).unwrap();
+
+    let mut detailed = StiffSolverRequest::Bdf { options }
+        .prepare_with_state_bounds(None, bounds.clone())
+        .unwrap();
+    detailed
+        .try_set_events(
+            vec![IvpEventDefinition::new(
+                "target",
+                Expr::parse_expression("alpha-0.9999"),
+                IvpEventDirection::Rising,
+                true,
+            )],
+            event_options,
+        )
+        .unwrap();
+    let detailed_attempt = detailed.try_solve_with_events_report(None);
+    assert!(
+        detailed_attempt.report.result.is_ok(),
+        "{:?}",
+        detailed_attempt.report.result
+    );
+    assert_eq!(
+        detailed_attempt.termination,
+        Some(StiffAttemptTermination::TerminalEvent)
+    );
+    let occurrence = detailed_attempt.event_occurrences.unwrap().remove(0);
+    assert!(
+        (occurrence.state[0] - 0.9999).abs() <= 2e-8,
+        "{occurrence:?}"
+    );
+    assert!(detailed.bdf_bound_failure_diagnostic().is_none());
+}
+
+#[test]
+fn bdf_bound_failure_stage_snapshot_is_detailed_only() {
+    use crate::numerical::BDF::BDF_api::BdfTelemetryMode;
+
+    let build = |telemetry_mode| {
+        BdfSolverOptions::for_bdf(
+            vec![Expr::parse_expression("-1")],
+            vec!["y".into()],
+            "t".into(),
+            0.0,
+            DVector::from_element(1, 1e-12),
+            1.0,
+            1.0,
+            1e-8,
+            1e-10,
+            None,
+            false,
+            None,
+        )
+        .with_telemetry_mode(telemetry_mode)
+    };
+    let bounds = || IvpStateBounds::try_new(vec![Some(0.0)], vec![Some(1.0)]).unwrap();
+
+    let mut counters = StiffSolverRequest::Bdf {
+        options: build(BdfTelemetryMode::Counters),
+    }
+    .prepare_with_state_bounds(None, bounds())
+    .unwrap();
+    let counters_attempt = counters.try_solve_with_report(None);
+    assert!(counters_attempt.result.is_err());
+    assert!(counters.bdf_bound_failure_diagnostic().is_none());
+
+    let mut detailed = StiffSolverRequest::Bdf {
+        options: build(BdfTelemetryMode::Detailed),
+    }
+    .prepare_with_state_bounds(None, bounds())
+    .unwrap();
+    let detailed_attempt = detailed.try_solve_with_report(None);
+    assert!(detailed_attempt.result.is_err());
+    let diagnostic = detailed.bdf_bound_failure_diagnostic().unwrap_or_else(|| {
+        panic!(
+            "missing BDF bound diagnostic for {:?}",
+            detailed_attempt.result
+        )
+    });
+    assert_eq!(
+        diagnostic.stage,
+        crate::numerical::BDF::BDF_solver::BdfBoundFailureStage::Predictor
+    );
+    assert!(diagnostic.accepted_state[0] >= 0.0 && diagnostic.accepted_state[0] <= 1.0);
+    assert!(diagnostic.predictor_state[0] < 0.0);
+}
+
+#[test]
+fn lsode2_pte_zero_order_full_formula_reaches_terminal_event() {
+    use crate::numerical::ivp_events::{IvpEventDefinition, IvpEventDirection, IvpEventOptions};
+    use crate::symbolic::ivp_telemetry::IvpTelemetry;
+
+    let rhs = Expr::parse_expression(
+        "3.07123012979371884e27*exp(-8.73200339991302753e4/(8.314*(298.15+(1.0/60.0)*t)))*alpha^0*(1-alpha)^0",
+    );
+    let config = Lsode2ProblemConfig::new(
+        vec![rhs],
+        vec!["alpha".into()],
+        "t".into(),
+        0.0,
+        DVector::from_element(1, 0.001),
+        34500.0,
+        34500.0,
+        1e-8,
+        1e-10,
+    )
+    .with_telemetry(IvpTelemetry::detailed());
+    let bounds = IvpStateBounds::try_new(vec![Some(0.0)], vec![Some(1.0)]).unwrap();
+    let mut prepared = StiffSolverRequest::Lsode2 {
+        config,
+        logging_level: None,
+    }
+    .prepare_with_state_bounds(None, bounds)
+    .unwrap();
+    prepared
+        .try_set_events(
+            vec![IvpEventDefinition::new(
+                "target",
+                Expr::parse_expression("alpha-0.9999"),
+                IvpEventDirection::Rising,
+                true,
+            )],
+            IvpEventOptions::try_new(1e-20, 100, 1).unwrap(),
+        )
+        .unwrap();
+
+    let attempt = prepared.try_solve_with_events_report(None);
+    assert!(attempt.report.result.is_ok(), "{:?}", attempt.report.result);
+    assert_eq!(
+        attempt.termination,
+        Some(StiffAttemptTermination::TerminalEvent),
+        "full m=n=0 expression should reach the target without a native error-weight failure"
+    );
+    let occurrence = attempt.event_occurrences.unwrap().remove(0);
+    assert!(
+        (occurrence.state[0] - 0.9999).abs() <= 2e-9,
+        "{occurrence:?}"
+    );
+}
+
+#[test]
 fn lsode2_auto_localizes_terminal_bound_event_after_default_probe_cadence() {
     use crate::numerical::LSODE2::{
         Lsode2ControllerConfig, Lsode2NativeExecutionConfig, Lsode2ResidualJacobianSource,

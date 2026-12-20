@@ -1724,10 +1724,10 @@ impl BE {
             };
             if let Some(violation) = bound_violation
                 && self.event_monitor.is_some()
-                && let Some(hit_time) =
-                    violation.estimate_linear_boundary_hit_time(step_start_time, self.y.as_slice())
+                && let Some(hit_offset) = violation
+                    .estimate_linear_boundary_hit_offset(step_start_time, self.y.as_slice())
             {
-                let retry_step = (hit_time - step_start_time).abs();
+                let retry_step = hit_offset.abs();
                 if retry_step.is_finite() && retry_step > 0.0 {
                     self.h = Some(retry_step);
                     self.status = BeStatus::Running;

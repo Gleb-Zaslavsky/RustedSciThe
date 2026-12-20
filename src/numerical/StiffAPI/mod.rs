@@ -1304,6 +1304,18 @@ impl PreparedStiffSolver {
         }
     }
 
+    /// Detailed-only predictor/Newton state context for the most recent BDF
+    /// hard-bound failure. Other routes expose their native error and partial
+    /// attempt data but do not currently provide this BDF-specific snapshot.
+    pub fn bdf_bound_failure_diagnostic(
+        &self,
+    ) -> Option<&crate::numerical::BDF::BDF_api::BdfBoundFailureDiagnostic> {
+        match self {
+            Self::Bdf(solver) => solver.last_bound_failure_diagnostic(),
+            Self::Radau(_) | Self::BackwardEuler(_) | Self::Lsode2(_) => None,
+        }
+    }
+
     /// Report which native solver was selected by the request.
     pub const fn kind(&self) -> StiffSolverKind {
         match self {

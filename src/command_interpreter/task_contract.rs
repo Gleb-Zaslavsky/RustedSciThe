@@ -3535,6 +3535,13 @@ fn classify_ivp_backend_error(
             None,
             Value::Null,
         ),
+        NativeNumericalFailure { stage, cause } => error_class(
+            "ivp.native.numerical_failure",
+            "ivp_native_numerical_failure",
+            "solve",
+            None,
+            json!({"numerical_stage": format!("{stage:?}"), "cause": format!("{cause:?}")}),
+        ),
         AotArtifactMissing { .. } => error_class(
             "ivp.aot.artifact_missing",
             "ivp_aot_artifact_missing",
@@ -4106,6 +4113,13 @@ fn classify_lsode2_error(
             Value::Null,
         ),
         GeneratedBackend(error) => classify_ivp_backend_error(error),
+        NativeNumericalFailure { stage, cause } => error_class(
+            "ivp.lsode2.native_numerical.failed",
+            "lsode2_native_numerical_error",
+            "solve",
+            None,
+            json!({"numerical_stage": format!("{stage:?}"), "cause": format!("{cause:?}")}),
+        ),
         NativeStep(_) => error_class(
             "ivp.lsode2.native_step.failed",
             "lsode2_native_step_error",

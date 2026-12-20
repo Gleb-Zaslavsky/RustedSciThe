@@ -51,7 +51,9 @@ pub use crate::numerical::logging::SolverLogLevel;
 use crate::symbolic::ivp_telemetry::{
     IvpColdStage, IvpTelemetryExecution, IvpTelemetrySnapshot, IvpWarmStage,
 };
-use crate::symbolic::symbolic_ivp::{IvpBackendError, IvpSymbolicAssemblyBackend};
+use crate::symbolic::symbolic_ivp::{
+    IvpBackendError, IvpNativeNumericalCause, IvpNativeNumericalStage, IvpSymbolicAssemblyBackend,
+};
 use crate::symbolic::symbolic_ivp_generated::IvpBackendStatistics;
 use nalgebra::{DMatrix, DVector};
 use std::collections::HashMap;
@@ -120,6 +122,10 @@ pub enum Lsode2Error {
     UnsupportedBackend(&'static str),
     InvalidConfig(String),
     GeneratedBackend(IvpBackendError),
+    NativeNumericalFailure {
+        stage: IvpNativeNumericalStage,
+        cause: IvpNativeNumericalCause,
+    },
     NativeStep(String),
     NativeIntegrationLimitsExhausted {
         final_t: f64,
@@ -241,6 +247,9 @@ impl fmt::Display for Lsode2Error {
             Self::UnsupportedBackend(message) => write!(f, "{message}"),
             Self::InvalidConfig(message) => write!(f, "{message}"),
             Self::GeneratedBackend(err) => write!(f, "{err}"),
+            Self::NativeNumericalFailure { stage, cause } => {
+                write!(f, "LSODE2 native numerical failure at {stage:?}: {cause:?}")
+            }
             Self::NativeStep(message) => write!(f, "{message}"),
             Self::NativeIntegrationLimitsExhausted {
                 final_t,
@@ -290,6 +299,7 @@ impl std::error::Error for Lsode2Error {
             Self::Sampling(error) => Some(error),
             Self::UnsupportedBackend(_)
             | Self::InvalidConfig(_)
+            | Self::NativeNumericalFailure { .. }
             | Self::NativeStep(_)
             | Self::NativeIntegrationLimitsExhausted { .. }
             | Self::StateBoundsMustBeSetBeforePreparation
@@ -300,7 +310,12 @@ impl std::error::Error for Lsode2Error {
 
 impl From<IvpBackendError> for Lsode2Error {
     fn from(value: IvpBackendError) -> Self {
-        Self::GeneratedBackend(value)
+        match value {
+            IvpBackendError::NativeNumericalFailure { stage, cause } => {
+                Self::NativeNumericalFailure { stage, cause }
+            }
+            other => Self::GeneratedBackend(other),
+        }
     }
 }
 

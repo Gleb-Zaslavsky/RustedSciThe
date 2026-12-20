@@ -35,7 +35,7 @@ pub enum Lsode2HistoryError {
     EmptySystem,
     InvalidOrder { order: usize, max_order: usize },
     DimensionMismatch { expected: usize, actual: usize },
-    NonPositiveErrorWeight { index: usize, value: f64 },
+    InvalidErrorWeight { index: usize, value: f64 },
 }
 
 impl std::fmt::Display for Lsode2HistoryError {
@@ -52,9 +52,9 @@ impl std::fmt::Display for Lsode2HistoryError {
                 f,
                 "LSODE2 history dimension mismatch: expected {expected}, got {actual}"
             ),
-            Self::NonPositiveErrorWeight { index, value } => write!(
+            Self::InvalidErrorWeight { index, value } => write!(
                 f,
-                "LSODE2 error weight at index {index} must be positive, got {value}"
+                "LSODE2 error weight at index {index} must be finite and positive, got {value}"
             ),
         }
     }
@@ -341,7 +341,7 @@ pub fn error_weights(
 
     for (index, value) in weights.iter().copied().enumerate() {
         if !value.is_finite() || value <= 0.0 {
-            return Err(Lsode2HistoryError::NonPositiveErrorWeight { index, value });
+            return Err(Lsode2HistoryError::InvalidErrorWeight { index, value });
         }
     }
     Ok(weights)
@@ -361,7 +361,7 @@ pub fn weighted_rms_norm(values: &[f64], weights: &[f64]) -> Result<f64, Lsode2H
     let mut sum = 0.0;
     for (index, (&value, &weight)) in values.iter().zip(weights.iter()).enumerate() {
         if !weight.is_finite() || weight <= 0.0 {
-            return Err(Lsode2HistoryError::NonPositiveErrorWeight {
+            return Err(Lsode2HistoryError::InvalidErrorWeight {
                 index,
                 value: weight,
             });
@@ -538,7 +538,7 @@ mod tests {
         let nonpositive = error_weights(&[0.0], &Lsode2Tolerance::scalar(0.0, 0.0)).unwrap_err();
         assert!(matches!(
             nonpositive,
-            Lsode2HistoryError::NonPositiveErrorWeight { index: 0, .. }
+            Lsode2HistoryError::InvalidErrorWeight { index: 0, .. }
         ));
     }
 

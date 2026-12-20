@@ -125,9 +125,10 @@
 //! - Automatic step size reduction for difficult regions
 //! - Clear error messages for debugging
 
+pub use crate::numerical::BDF::BDF_solver::BdfBoundFailureDiagnostic;
 use crate::numerical::BDF::BDF_solver::{
-    BDF, BdfConfigurationError, BdfDenseOutputError, BdfJacobian, BdfLinearBackend,
-    BdfOperationCounters, BdfStepError,
+    BDF, BdfBoundFailureStage, BdfConfigurationError, BdfDenseOutputError, BdfJacobian,
+    BdfLinearBackend, BdfOperationCounters, BdfStepError,
 };
 pub use crate::numerical::BDF::BDF_solver::{BdfJacobianCallbackError, BdfJacobianSource};
 use crate::numerical::logging::SolverLogLevel;
@@ -864,6 +865,7 @@ pub struct ODEsolver {
     pending_state_bound_violation: Option<IvpStateBoundViolation>,
     events: Option<IvpEventMonitor>,
     boundary_trial_terminal_event: bool,
+    last_bound_failure_diagnostic: Option<BdfBoundFailureDiagnostic>,
 }
 impl ODEsolver {
     /// Configure optional hard state bounds before backend preparation.
@@ -1035,6 +1037,7 @@ impl ODEsolver {
             pending_state_bound_violation: None,
             events: None,
             boundary_trial_terminal_event: false,
+            last_bound_failure_diagnostic: None,
         }
     }
 
@@ -2042,6 +2045,9 @@ impl ODEsolver {
                     message: error.to_string(),
                 }
             })?;
+        Solver_instance.set_bound_failure_diagnostics_enabled(
+            self.telemetry_mode == BdfTelemetryMode::Detailed,
+        );
         self.preparation_timings.runtime_initialization_ms =
             elapsed_ms(runtime_initialization_started);
 
@@ -2295,6 +2301,7 @@ impl ODEsolver {
     }
 
     fn try_step(&mut self) -> Result<(), BdfSolveError> {
+        self.last_bound_failure_diagnostic = None;
         let t = self.Solver_instance.t;
         if t == self.t_bound {
             self.Solver_instance.t_old = Some(t);
@@ -2368,6 +2375,26 @@ impl ODEsolver {
                     Err(error) => return Err(BdfSolveError::EventScan(error)),
                 }
             }
+            if self.telemetry_mode == BdfTelemetryMode::Detailed
+                && let BdfStepError::StateBoundViolation(violation) = error
+                && let (Some(accepted_time), Some(predictor_time), Some(stage)) = (
+                    self.Solver_instance.boundary_event_start_time,
+                    self.Solver_instance.boundary_event_trial_time,
+                    self.Solver_instance.boundary_event_trial_stage,
+                )
+            {
+                let newton_candidate_state = (stage == BdfBoundFailureStage::NewtonCandidate)
+                    .then(|| self.Solver_instance.boundary_event_trial_state.clone());
+                self.last_bound_failure_diagnostic = Some(BdfBoundFailureDiagnostic {
+                    stage,
+                    accepted_time,
+                    accepted_state: self.Solver_instance.boundary_event_start_state.clone(),
+                    predictor_time,
+                    predictor_state: self.Solver_instance.boundary_event_predictor_state.clone(),
+                    newton_candidate_state,
+                    violation,
+                });
+            }
             self.status = BdfStatus::Failed;
             return Err(BdfSolveError::Step(error));
         }
@@ -2376,6 +2403,13 @@ impl ODEsolver {
             self.status = BdfStatus::Finished;
         }
         Ok(())
+    }
+
+    /// Detailed-only snapshot of the latest hard-bound failure.
+    /// Returns `None` unless telemetry is `Detailed` and a rejected predictor
+    /// or Newton candidate caused the solve attempt to fail on bounds.
+    pub fn last_bound_failure_diagnostic(&self) -> Option<&BdfBoundFailureDiagnostic> {
+        self.last_bound_failure_diagnostic.as_ref()
     }
 
     /// Executes a complete solve and returns a typed failure while preserving
