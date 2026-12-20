@@ -133,13 +133,21 @@ impl PreparedNativeCallbacks {
 
         let violation_slot = Rc::clone(&self.state_bound_violation);
         let jacobian = Rc::clone(&self.jacobian);
+        let residual = Rc::clone(&self.residual);
         let dimension = jacobian_bounds.dimension();
         self.jacobian = Rc::new(RefCell::new(Box::new(move |time, state| {
             if let Some(violation) = jacobian_bounds.violation(time, state.as_slice()) {
                 violation_slot.borrow_mut().get_or_insert(violation);
                 return BdfJacobian::Dense(DMatrix::from_element(dimension, dimension, f64::NAN));
             }
-            (jacobian.borrow_mut())(time, state)
+            let symbolic = (jacobian.borrow_mut())(time, state);
+            if !jacobian_bounds.is_on_boundary(state.as_slice())
+                || bdf_jacobian_is_finite(&symbolic)
+            {
+                return symbolic;
+            }
+            bounded_finite_difference_jacobian(&*residual, time, state, &jacobian_bounds, &symbolic)
+                .unwrap_or(symbolic)
         })));
         self.state_bounds = Some(bounds);
         self
@@ -196,6 +204,105 @@ impl PreparedNativeCallbacks {
             *slot = values.clone();
         }
         Ok(())
+    }
+}
+
+fn bdf_jacobian_is_finite(jacobian: &BdfJacobian) -> bool {
+    match jacobian {
+        BdfJacobian::Dense(matrix) => matrix.iter().all(|value| value.is_finite()),
+        BdfJacobian::SparseTriplets { triplets, .. } => {
+            triplets.iter().all(|entry| entry.val.is_finite())
+        }
+        BdfJacobian::Banded(matrix) => {
+            let n = matrix.n();
+            (0..n).all(|column| {
+                let first_row = column.saturating_sub(matrix.ku());
+                let end_row = (column + matrix.kl() + 1).min(n);
+                (first_row..end_row).all(|row| matrix[(row, column)].is_finite())
+            })
+        }
+    }
+}
+
+fn bounded_finite_difference_jacobian(
+    residual: &NativeResidualFn,
+    time: f64,
+    state: &DVector<f64>,
+    bounds: &IvpStateBounds,
+    template: &BdfJacobian,
+) -> Option<BdfJacobian> {
+    if bounds.violation(time, state.as_slice()).is_some() {
+        return None;
+    }
+    let f0 = residual(time, state);
+    if f0.len() != state.len() || f0.iter().any(|value| !value.is_finite()) {
+        return None;
+    }
+
+    let n = state.len();
+    let relative_step = f64::EPSILON.sqrt();
+    let mut dense = DMatrix::zeros(n, n);
+    let mut perturbed = state.clone_owned();
+    for column in 0..n {
+        let step = relative_step * state[column].abs().max(1.0);
+        perturbed[column] = state[column] + step;
+        let delta = if bounds.violation(time, perturbed.as_slice()).is_none() {
+            step
+        } else {
+            perturbed[column] = state[column] - step;
+            if bounds.violation(time, perturbed.as_slice()).is_some() {
+                perturbed[column] = state[column];
+                return None;
+            }
+            -step
+        };
+        let f_perturbed = residual(time, &perturbed);
+        perturbed[column] = state[column];
+        if f_perturbed.len() != n || f_perturbed.iter().any(|value| !value.is_finite()) {
+            return None;
+        }
+        for row in 0..n {
+            dense[(row, column)] = (f_perturbed[row] - f0[row]) / delta;
+        }
+    }
+    if dense.iter().any(|value| !value.is_finite()) {
+        return None;
+    }
+
+    match template {
+        BdfJacobian::Dense(_) => Some(BdfJacobian::Dense(dense)),
+        BdfJacobian::SparseTriplets { .. } => {
+            let triplets = dense
+                .iter()
+                .enumerate()
+                .filter_map(|(flat_index, &value)| {
+                    if value == 0.0 {
+                        None
+                    } else {
+                        let row = flat_index % n;
+                        let column = flat_index / n;
+                        Some(faer::sparse::Triplet::new(row, column, value))
+                    }
+                })
+                .collect();
+            Some(BdfJacobian::SparseTriplets { n, triplets })
+        }
+        BdfJacobian::Banded(template) => {
+            let mut banded = Banded::zeros(n, template.kl(), template.ku()).ok()?;
+            for column in 0..n {
+                for row in 0..n {
+                    let value = dense[(row, column)];
+                    if value == 0.0 {
+                        continue;
+                    }
+                    if !banded.in_band(row, column) {
+                        return None;
+                    }
+                    banded.set(row, column, value).ok()?;
+                }
+            }
+            Some(BdfJacobian::Banded(banded))
+        }
     }
 }
 
@@ -1185,7 +1292,7 @@ where
 
             loop {
                 total_iterations += 1;
-                let outcome = {
+                let outcome_result = {
                     let _iteration_scope = self
                         .telemetry
                         .scoped_warm_stage(IvpWarmStage::ControllerIteration);
@@ -1196,9 +1303,28 @@ where
                             &mut executor,
                             force_refresh_on_next_correction,
                         )
-                        .map_err(map_nonlinear_driver_error)?
                 };
                 force_refresh_on_next_correction = false;
+                let outcome = match outcome_result {
+                    Ok(outcome) => outcome,
+                    Err(error @ super::nonlinear_driver::Lsode2NonlinearDriverError::NonFiniteNewtonCandidate { .. }) => {
+                        let (retry, _) = self
+                            .driver
+                            .reject_after_nonlinear_failure()
+                            .map_err(map_nonlinear_driver_error)?;
+                        let Some(next_refresh_requested) = retry_refresh_requested(retry.action)
+                        else {
+                            return Err(map_nonlinear_driver_error(error));
+                        };
+                        retry_count += 1;
+                        if next_refresh_requested {
+                            jacobian_refresh_retry_count += 1;
+                        }
+                        refresh_requested = next_refresh_requested;
+                        break;
+                    }
+                    Err(error) => return Err(map_nonlinear_driver_error(error)),
+                };
 
                 let _outcome_scope = self
                     .telemetry
@@ -1936,6 +2062,21 @@ fn map_nonlinear_driver_error(
         super::nonlinear_driver::Lsode2NonlinearDriverError::Correction(error) => {
             map_correction_error(error)
         }
+        super::nonlinear_driver::Lsode2NonlinearDriverError::NonFiniteNewtonCandidate {
+            time,
+            index,
+            value,
+            trial_state,
+        } => IvpBackendError::NativeNumericalFailure {
+            stage: crate::symbolic::symbolic_ivp::IvpNativeNumericalStage::NewtonCandidateUpdate,
+            cause:
+                crate::symbolic::symbolic_ivp::IvpNativeNumericalCause::NonFiniteNewtonCandidate {
+                    time,
+                    index,
+                    value,
+                    trial_state,
+                },
+        },
         other => IvpBackendError::GeneratedBackendFailure {
             message: other.to_string(),
         },
@@ -2846,5 +2987,56 @@ mod tests {
                 cause: IvpNativeNumericalCause::InvalidErrorWeight { index: 0, value }
             } if value.is_nan()
         ));
+
+        let candidate_failure = map_nonlinear_driver_error(
+            super::super::nonlinear_driver::Lsode2NonlinearDriverError::NonFiniteNewtonCandidate {
+                time: 3.5,
+                index: 0,
+                value: f64::NAN,
+                trial_state: vec![f64::NAN, 0.25],
+            },
+        );
+        assert!(matches!(
+            candidate_failure,
+            IvpBackendError::NativeNumericalFailure {
+                stage: IvpNativeNumericalStage::NewtonCandidateUpdate,
+                cause: IvpNativeNumericalCause::NonFiniteNewtonCandidate {
+                    time,
+                    index: 0,
+                    value,
+                    trial_state,
+                },
+            } if time == 3.5 && value.is_nan() && trial_state[1] == 0.25
+        ));
+    }
+
+    #[test]
+    fn bounded_jacobian_fallback_uses_interior_probe_at_upper_bound() {
+        use std::cell::Cell;
+
+        let outside_probe = Rc::new(Cell::new(false));
+        let outside_probe_in_callback = Rc::clone(&outside_probe);
+        let residual: Rc<NativeResidualFn> = Rc::new(move |_, state| {
+            if !(0.0..=1.0).contains(&state[0]) {
+                outside_probe_in_callback.set(true);
+                return DVector::from_element(1, f64::NAN);
+            }
+            DVector::from_element(1, 2.0)
+        });
+        let bounds = IvpStateBounds::try_new(vec![Some(0.0)], vec![Some(1.0)])
+            .expect("bounds should be valid");
+        let state = DVector::from_element(1, 1.0);
+        let symbolic = BdfJacobian::Dense(DMatrix::from_element(1, 1, f64::NAN));
+
+        let fallback =
+            bounded_finite_difference_jacobian(&*residual, 0.0, &state, &bounds, &symbolic)
+                .expect("one-sided bounded finite difference should be available");
+
+        assert!(bdf_jacobian_is_finite(&fallback));
+        assert!(matches!(fallback, BdfJacobian::Dense(matrix) if matrix[(0, 0)] == 0.0));
+        assert!(
+            !outside_probe.get(),
+            "RHS must not be evaluated outside bounds"
+        );
     }
 }

@@ -32,6 +32,12 @@ pub enum Lsode2NonlinearDriverError {
     StepCycle(Lsode2StepCycleError),
     Correction(Lsode2CorrectionError),
     Executor(Lsode2NativeExecutorError),
+    NonFiniteNewtonCandidate {
+        time: f64,
+        index: usize,
+        value: f64,
+        trial_state: Vec<f64>,
+    },
     NoActivePrediction,
 }
 
@@ -41,6 +47,12 @@ impl std::fmt::Display for Lsode2NonlinearDriverError {
             Self::StepCycle(err) => write!(f, "{err}"),
             Self::Correction(err) => write!(f, "{err}"),
             Self::Executor(err) => write!(f, "{err}"),
+            Self::NonFiniteNewtonCandidate {
+                time, index, value, ..
+            } => write!(
+                f,
+                "LSODE2 Newton candidate at t={time} is non-finite at state index {index}: {value}"
+            ),
             Self::NoActivePrediction => write!(
                 f,
                 "LSODE2 nonlinear driver requires begin_step() before correction submission"
@@ -352,6 +364,19 @@ impl Lsode2NonlinearStepDriver {
             correction
         };
         *y_candidate += &correction_y;
+        if let Some((index, value)) = y_candidate
+            .iter()
+            .copied()
+            .enumerate()
+            .find(|(_, value)| !value.is_finite())
+        {
+            return Err(Lsode2NonlinearDriverError::NonFiniteNewtonCandidate {
+                time: prediction.t_trial,
+                index,
+                value,
+                trial_state: y_candidate.as_slice().to_vec(),
+            });
+        }
 
         // DSTODA mirroring:
         // nonlinear correction convergence (`DEL`, `DSM`, error test ACOR/TESCO)

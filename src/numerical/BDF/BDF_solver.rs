@@ -2468,7 +2468,7 @@ impl BDF {
         &mut self,
         boundary_event_retry: bool,
     ) -> (bool, Option<BdfStepError>) {
-        const MAX_BOUNDARY_EVENT_RETRIES: usize = 4;
+        const MAX_BOUND_TRIAL_RETRIES: usize = 8;
         let t = self.t;
         self.boundary_event_trial_time = None;
         self.boundary_event_start_time = None;
@@ -2550,7 +2550,7 @@ impl BDF {
         let mut safety = 0.0;
         // error_norm preallocation
         let mut error_norm = 0.0;
-        while !step_accepted {
+        'step: while !step_accepted {
             if h_abs < min_step {
                 return (
                     false,
@@ -2600,7 +2600,7 @@ impl BDF {
                 }
                 if boundary_event_retry {
                     boundary_event_retries = boundary_event_retries.saturating_add(1);
-                    if boundary_event_retries >= MAX_BOUNDARY_EVENT_RETRIES {
+                    if boundary_event_retries >= MAX_BOUND_TRIAL_RETRIES {
                         self.boundary_event_trial_time = Some(t_new);
                         self.boundary_event_trial_state
                             .copy_from_slice(y_predict.as_slice());
@@ -2704,7 +2704,7 @@ impl BDF {
                         .then_some(self.boundary_event_trial_state.as_mut_slice()),
                 ) {
                     Ok(result) => result,
-                    Err(BdfStepError::StateBoundViolation(violation)) if boundary_event_retry => {
+                    Err(BdfStepError::StateBoundViolation(violation)) => {
                         if self.collect_bound_failure_diagnostics {
                             self.boundary_event_trial_time = Some(t_new);
                             self.boundary_event_start_time = Some(t);
@@ -2716,7 +2716,7 @@ impl BDF {
                                 .copy_from_slice(y_predict.as_slice());
                         }
                         boundary_event_retries = boundary_event_retries.saturating_add(1);
-                        if boundary_event_retries >= MAX_BOUNDARY_EVENT_RETRIES {
+                        if boundary_event_retries >= MAX_BOUND_TRIAL_RETRIES {
                             self.boundary_event_trial_time = Some(t_new);
                             self.boundary_event_start_time = Some(t);
                             self.boundary_event_start_state
@@ -2725,25 +2725,33 @@ impl BDF {
                                 Some(BdfBoundFailureStage::NewtonCandidate);
                             return (false, Some(BdfStepError::StateBoundViolation(violation)));
                         }
-                        let Some(hit_offset) =
-                            violation.estimate_linear_boundary_hit_offset(t, self.y.as_slice())
-                        else {
-                            return (false, Some(BdfStepError::StateBoundViolation(violation)));
-                        };
-                        let hit_h = hit_offset.abs();
-                        let attempted_h = (t_new - t).abs();
-                        let factor = hit_h / attempted_h;
-                        if !hit_h.is_finite() || hit_h <= 0.0 || hit_h >= attempted_h {
-                            return (false, Some(BdfStepError::StateBoundViolation(violation)));
+                        if boundary_event_retry
+                            && let Some(hit_offset) =
+                                violation.estimate_linear_boundary_hit_offset(t, self.y.as_slice())
+                        {
+                            let hit_h = hit_offset.abs();
+                            let attempted_h = (t_new - t).abs();
+                            let factor = hit_h / attempted_h;
+                            if hit_h.is_finite() && hit_h > 0.0 && hit_h < attempted_h {
+                                h_abs = hit_h;
+                                change_D(&mut D, order, factor);
+                                self.n_equal_steps = 0;
+                                linear_factorization = None;
+                                if self.collect_operation_counters {
+                                    self.rejected_step_attempts += 1;
+                                }
+                                // Rebuild the trial at the estimated boundary
+                                // time instead of reusing this Newton candidate.
+                                continue 'step;
+                            }
                         }
-                        h_abs = hit_h;
-                        change_D(&mut D, order, factor);
-                        self.n_equal_steps = 0;
-                        linear_factorization = None;
-                        if self.collect_operation_counters {
-                            self.rejected_step_attempts += 1;
-                        }
-                        continue;
+                        // Exit the Newton loop so the outer step loop rebuilds
+                        // t_new, the predictor and shifted Jacobian for the
+                        // reduced step. Retrying Newton here would reuse the
+                        // same trial time and predictor.
+                        last_newton_failure = Some(BdfStepError::StateBoundViolation(violation));
+                        newton_failed = true;
+                        break;
                     }
                     Err(error) => return (false, Some(error)),
                 };

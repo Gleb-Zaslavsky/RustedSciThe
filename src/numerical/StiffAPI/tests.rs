@@ -613,31 +613,85 @@ fn bdf_bound_failure_stage_snapshot_is_detailed_only() {
 }
 
 #[test]
-fn lsode2_pte_zero_order_full_formula_reaches_terminal_event() {
+fn bdf_pte_material_30_retries_out_of_bounds_newton_candidate() {
+    use crate::numerical::BDF::BDF_api::BdfTelemetryMode;
     use crate::numerical::ivp_events::{IvpEventDefinition, IvpEventDirection, IvpEventOptions};
-    use crate::symbolic::ivp_telemetry::IvpTelemetry;
 
     let rhs = Expr::parse_expression(
-        "3.07123012979371884e27*exp(-8.73200339991302753e4/(8.314*(298.15+(1.0/60.0)*t)))*alpha^0*(1-alpha)^0",
+        "8.62326986869796734e22*exp(-2.66053664205180132e5/(8.31446261815324*(298.15+(1.0/60.0)*t)))*alpha^0.3868530962757617*(1-alpha)^1.1732479864151315",
     );
-    let config = Lsode2ProblemConfig::new(
+    let options = BdfSolverOptions::for_bdf(
         vec![rhs],
         vec!["alpha".into()],
         "t".into(),
         0.0,
         DVector::from_element(1, 0.001),
-        34500.0,
-        34500.0,
-        1e-8,
+        34_500.0,
+        f64::INFINITY,
         1e-10,
+        1e-8,
+        None,
+        false,
+        None,
     )
-    .with_telemetry(IvpTelemetry::detailed());
+    .with_telemetry_mode(BdfTelemetryMode::Detailed);
     let bounds = IvpStateBounds::try_new(vec![Some(0.0)], vec![Some(1.0)]).unwrap();
+    let mut prepared = StiffSolverRequest::Bdf { options }
+        .prepare_with_state_bounds(None, bounds)
+        .unwrap();
+    prepared
+        .try_set_events(
+            vec![IvpEventDefinition::new(
+                "target",
+                Expr::parse_expression("alpha-0.9999"),
+                IvpEventDirection::Rising,
+                true,
+            )],
+            IvpEventOptions::try_new(1e-10, 100, 1).unwrap(),
+        )
+        .unwrap();
+
+    let attempt = prepared.try_solve_with_events_report(None);
+    assert!(attempt.report.result.is_ok(), "{:?}", attempt.report.result);
+    assert_eq!(
+        attempt.termination,
+        Some(StiffAttemptTermination::TerminalEvent)
+    );
+    let occurrence = attempt.event_occurrences.unwrap().remove(0);
+    assert!(
+        (occurrence.state[0] - 0.9999).abs() <= 2e-8,
+        "{occurrence:?}"
+    );
+}
+
+#[test]
+fn lsode2_pte_zero_order_full_formula_reaches_terminal_event() {
+    use crate::numerical::ivp_events::{IvpEventDefinition, IvpEventDirection, IvpEventOptions};
+    use crate::symbolic::ivp_telemetry::IvpTelemetry;
+
+    let rhs = Expr::parse_expression(
+        "3.07123012979371884e27*exp(-87320.0339991302753/(8.31446261815324*(298.15+(1.0/60.0)*t)))*alpha^n*(1-alpha)^m",
+    );
+    let bounds = IvpStateBounds::try_new(vec![Some(0.0)], vec![Some(1.0)]).unwrap();
+    let config = Lsode2ProblemConfig::new(
+        vec![rhs.clone()],
+        vec!["alpha".into()],
+        "t".into(),
+        0.0,
+        DVector::from_element(1, 0.001),
+        34500.0,
+        f64::INFINITY,
+        1e-10,
+        1e-8,
+    )
+    .with_equation_parameters(vec!["n".into(), "m".into()])
+    .with_equation_parameter_values(DVector::from_vec(vec![0.0, 0.0]))
+    .with_telemetry(IvpTelemetry::detailed());
     let mut prepared = StiffSolverRequest::Lsode2 {
         config,
         logging_level: None,
     }
-    .prepare_with_state_bounds(None, bounds)
+    .prepare_with_state_bounds(None, bounds.clone())
     .unwrap();
     prepared
         .try_set_events(
@@ -662,6 +716,97 @@ fn lsode2_pte_zero_order_full_formula_reaches_terminal_event() {
     assert!(
         (occurrence.state[0] - 0.9999).abs() <= 2e-9,
         "{occurrence:?}"
+    );
+
+    // Exercise the same zero-order expression with the reported tiny fixed
+    // step without asking event localization to span more than one native
+    // dense segment. The full-interval case above covers terminal events.
+    let mut tiny_step_config = Lsode2ProblemConfig::new(
+        vec![rhs],
+        vec!["alpha".into()],
+        "t".into(),
+        0.0,
+        DVector::from_element(1, 0.001),
+        6e-13,
+        1e-13,
+        1e-10,
+        1e-8,
+    )
+    .with_equation_parameters(vec!["n".into(), "m".into()])
+    .with_equation_parameter_values(DVector::from_vec(vec![0.0, 0.0]))
+    .with_telemetry(IvpTelemetry::detailed());
+    tiny_step_config.first_step = Some(1e-13);
+    let mut tiny_step_solver = StiffSolverRequest::Lsode2 {
+        config: tiny_step_config,
+        logging_level: None,
+    }
+    .prepare_with_state_bounds(None, bounds)
+    .unwrap();
+    let tiny_step_attempt = tiny_step_solver.try_solve_with_events_report(None);
+    assert!(
+        tiny_step_attempt.report.result.is_ok(),
+        "tiny fixed-step zero-order formula should not produce NaN error weights: {:?}",
+        tiny_step_attempt.report.result
+    );
+    assert_eq!(
+        tiny_step_attempt.termination,
+        Some(StiffAttemptTermination::TimeBoundReached)
+    );
+
+    let mut tiny_step_event_config = Lsode2ProblemConfig::new(
+        vec![Expr::parse_expression(
+            "3.07123012979371884e27*exp(-87320.0339991302753/(8.31446261815324*(298.15+(1.0/60.0)*t)))*alpha^n*(1-alpha)^m",
+        )],
+        vec!["alpha".into()],
+        "t".into(),
+        0.0,
+        DVector::from_element(1, 0.001),
+        34500.0,
+        1e-13,
+        1e-10,
+        1e-8,
+    )
+    .with_equation_parameters(vec!["n".into(), "m".into()])
+    .with_equation_parameter_values(DVector::from_vec(vec![0.0, 0.0]));
+    tiny_step_event_config.first_step = Some(1e-13);
+    let mut tiny_step_event_solver = StiffSolverRequest::Lsode2 {
+        config: tiny_step_event_config,
+        logging_level: None,
+    }
+    .prepare_with_state_bounds(
+        None,
+        IvpStateBounds::try_new(vec![Some(0.0)], vec![Some(1.0)]).unwrap(),
+    )
+    .unwrap();
+    tiny_step_event_solver
+        .try_set_events(
+            vec![IvpEventDefinition::new(
+                "target",
+                Expr::parse_expression("alpha-0.9999"),
+                IvpEventDirection::Rising,
+                true,
+            )],
+            IvpEventOptions::try_new(1e-20, 100, 1).unwrap(),
+        )
+        .unwrap();
+    let tiny_step_event_attempt = tiny_step_event_solver.try_solve_with_events_report(None);
+    assert!(
+        tiny_step_event_attempt.report.result.is_ok(),
+        "tiny fixed-step full-interval event localization should keep event scanning aligned with accepted dense output: {:?}",
+        tiny_step_event_attempt.report.result
+    );
+    assert_eq!(
+        tiny_step_event_attempt.termination,
+        Some(StiffAttemptTermination::TerminalEvent)
+    );
+    let tiny_step_occurrence = tiny_step_event_attempt
+        .event_occurrences
+        .as_ref()
+        .and_then(|occurrences| occurrences.first())
+        .expect("tiny-step terminal event should publish its occurrence");
+    assert!(
+        (tiny_step_occurrence.state[0] - 0.9999).abs() <= 2e-8,
+        "tiny-step event state should be localized before the hard bound: {tiny_step_occurrence:?}"
     );
 }
 

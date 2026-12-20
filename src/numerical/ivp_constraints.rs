@@ -69,6 +69,12 @@ impl IvpStateBounds {
         self.lower.iter().all(Option::is_none) && self.upper.iter().all(Option::is_none)
     }
 
+    pub(crate) fn is_on_boundary(&self, state: &[f64]) -> bool {
+        state.iter().enumerate().any(|(component, &value)| {
+            self.lower[component] == Some(value) || self.upper[component] == Some(value)
+        })
+    }
+
     pub fn validate_dimension(&self, dimension: usize) -> Result<(), IvpStateBoundsConfigError> {
         if self.dimension() != dimension {
             return Err(IvpStateBoundsConfigError::DimensionMismatch {

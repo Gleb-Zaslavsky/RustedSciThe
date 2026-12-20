@@ -190,16 +190,26 @@ pub enum IvpBackendError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IvpNativeNumericalStage {
     ErrorWeightConstruction,
+    NewtonCandidateUpdate,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum IvpNativeNumericalCause {
-    InvalidErrorWeight { index: usize, value: f64 },
+    InvalidErrorWeight {
+        index: usize,
+        value: f64,
+    },
+    NonFiniteNewtonCandidate {
+        time: f64,
+        index: usize,
+        value: f64,
+        trial_state: Vec<f64>,
+    },
 }
 
 impl PartialEq for IvpNativeNumericalCause {
     fn eq(&self, other: &Self) -> bool {
-        match (*self, *other) {
+        match (self, other) {
             (
                 Self::InvalidErrorWeight {
                     index: left_index,
@@ -210,6 +220,30 @@ impl PartialEq for IvpNativeNumericalCause {
                     value: right_value,
                 },
             ) => left_index == right_index && left_value.to_bits() == right_value.to_bits(),
+            (
+                Self::NonFiniteNewtonCandidate {
+                    time: left_time,
+                    index: left_index,
+                    value: left_value,
+                    trial_state: left_state,
+                },
+                Self::NonFiniteNewtonCandidate {
+                    time: right_time,
+                    index: right_index,
+                    value: right_value,
+                    trial_state: right_state,
+                },
+            ) => {
+                left_time.to_bits() == right_time.to_bits()
+                    && left_index == right_index
+                    && left_value.to_bits() == right_value.to_bits()
+                    && left_state.len() == right_state.len()
+                    && left_state
+                        .iter()
+                        .zip(right_state)
+                        .all(|(left, right)| left.to_bits() == right.to_bits())
+            }
+            _ => false,
         }
     }
 }

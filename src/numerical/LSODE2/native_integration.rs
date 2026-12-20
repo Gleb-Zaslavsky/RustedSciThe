@@ -481,14 +481,24 @@ where
         let step_start = engine.state_snapshot();
         let step_start_y = engine.current_solution();
         let step_result = engine.step_once();
+        // A Newton trial can cross a bound and be rejected internally while a
+        // later correction retry accepts an in-bounds state. In that case the
+        // stale trial diagnostic must not trigger a retry after commit. If the
+        // attempt itself failed/rejected, however, its trial violation remains
+        // actionable because runtime time is still at the saved step start.
         let accepted_state_violation = callbacks.and_then(|callbacks| {
             let state = engine.current_solution();
             let time = engine.state_snapshot().t;
             callbacks.state_bound_violation(time, &state)
         });
-        if let Some(violation) = accepted_state_violation
-            .or_else(|| callbacks.and_then(PreparedNativeCallbacks::take_state_bound_violation))
-        {
+        let trial_state_violation = callbacks.and_then(PreparedNativeCallbacks::take_state_bound_violation);
+        let attempt_was_not_accepted = !matches!(&step_result, Ok(report) if report.accepted());
+        let relevant_violation = accepted_state_violation.or_else(|| {
+            attempt_was_not_accepted
+                .then_some(trial_state_violation)
+                .flatten()
+        });
+        if let Some(violation) = relevant_violation {
             if events.is_some() {
                 let hit_offset =
                     violation.estimate_linear_boundary_hit_offset(step_start.t, &step_start_y);
@@ -530,6 +540,11 @@ where
                 event_error: None,
                 statistics: engine.statistics().clone(),
             });
+        }
+        if accepted_state_violation.is_none()
+            && let Some(callbacks) = callbacks
+        {
+            callbacks.clear_state_bound_violation();
         }
         let report = match step_result {
             Ok(report) => report,
