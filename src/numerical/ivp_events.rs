@@ -401,7 +401,36 @@ impl IvpEventMonitor {
         &mut self,
         endpoint_time: f64,
         endpoint_state: &[f64],
+        interpolate: impl FnMut(f64, &mut [f64]) -> Result<(), E>,
+    ) -> Result<bool, IvpEventScanError<E>> {
+        self.scan_accepted_segment_internal(endpoint_time, endpoint_state, interpolate, None)
+    }
+
+    /// Scan an accepted segment while requiring published roots to satisfy a
+    /// caller-owned state invariant. If a rounded root lies outside that
+    /// invariant, localization continues on the admissible side of the same
+    /// event bracket; no state projection is performed.
+    pub(crate) fn scan_accepted_segment_with_state_filter<E>(
+        &mut self,
+        endpoint_time: f64,
+        endpoint_state: &[f64],
         mut interpolate: impl FnMut(f64, &mut [f64]) -> Result<(), E>,
+        mut state_is_acceptable: impl FnMut(f64, &[f64]) -> bool,
+    ) -> Result<bool, IvpEventScanError<E>> {
+        self.scan_accepted_segment_internal(
+            endpoint_time,
+            endpoint_state,
+            &mut interpolate,
+            Some(&mut state_is_acceptable),
+        )
+    }
+
+    fn scan_accepted_segment_internal<E>(
+        &mut self,
+        endpoint_time: f64,
+        endpoint_state: &[f64],
+        mut interpolate: impl FnMut(f64, &mut [f64]) -> Result<(), E>,
+        mut state_is_acceptable: Option<&mut dyn FnMut(f64, &[f64]) -> bool>,
     ) -> Result<bool, IvpEventScanError<E>> {
         if !self.initialized {
             return Err(IvpEventScanError::Uninitialized);
@@ -426,10 +455,47 @@ impl IvpEventMonitor {
                 continue;
             }
             let left_time = self.previous_time;
-            let root_time = if endpoint_roundoff_root {
-                interpolate(endpoint_time, &mut self.state_scratch)
-                    .map_err(IvpEventScanError::Interpolation)?;
+            let endpoint_acceptable =
+                if let Some(state_is_acceptable) = state_is_acceptable.as_deref_mut() {
+                    interpolate(endpoint_time, &mut self.state_scratch)
+                        .map_err(IvpEventScanError::Interpolation)?;
+                    state_is_acceptable(endpoint_time, &self.state_scratch)
+                } else if endpoint_roundoff_root {
+                    interpolate(endpoint_time, &mut self.state_scratch)
+                        .map_err(IvpEventScanError::Interpolation)?;
+                    true
+                } else {
+                    true
+                };
+            let root_time = if endpoint_roundoff_root && endpoint_acceptable {
                 endpoint_time
+            } else if let Some(state_is_acceptable) = state_is_acceptable.as_deref_mut() {
+                interpolate(left_time, &mut self.state_scratch)
+                    .map_err(IvpEventScanError::Interpolation)?;
+                let left_acceptable = state_is_acceptable(left_time, &self.state_scratch);
+                let root_time = localize_bracketed_ivp_event_with_state_filter(
+                    left_time,
+                    endpoint_time,
+                    left_value,
+                    right_value,
+                    left_acceptable,
+                    endpoint_acceptable,
+                    self.options.time_tolerance,
+                    self.options.max_localization_iterations,
+                    |time| {
+                        interpolate(time, &mut self.state_scratch)
+                            .map_err(IvpEventRootEvaluationError::Interpolation)?;
+                        let event_value = self
+                            .prepared
+                            .evaluate_one(index, time, &self.state_scratch, &self.parameters)
+                            .map_err(IvpEventRootEvaluationError::Event)?;
+                        Ok((event_value, state_is_acceptable(time, &self.state_scratch)))
+                    },
+                )
+                .map_err(IvpEventScanError::Localization)?;
+                interpolate(root_time, &mut self.state_scratch)
+                    .map_err(IvpEventScanError::Interpolation)?;
+                root_time
             } else {
                 let root_time = localize_bracketed_ivp_event(
                     left_time,
@@ -908,6 +974,102 @@ pub fn localize_bracketed_ivp_event<E>(
         } else {
             right_time = middle_time;
             right_value = middle_value;
+        }
+    }
+
+    Err(IvpEventLocalizationError::IterationLimit {
+        remaining_time_width: (right_time - left_time).abs(),
+    })
+}
+
+/// Localize an event while retaining only states accepted by a caller-owned
+/// invariant. The returned time is an actual bracket endpoint, never a
+/// projected state. This is used when a terminal event coincides with a hard
+/// state boundary and floating-point interpolation rounds the root outward.
+fn localize_bracketed_ivp_event_with_state_filter<E>(
+    mut left_time: f64,
+    mut right_time: f64,
+    mut left_value: f64,
+    mut right_value: f64,
+    mut left_acceptable: bool,
+    mut right_acceptable: bool,
+    time_tolerance: f64,
+    max_iterations: usize,
+    mut evaluate: impl FnMut(f64) -> Result<(f64, bool), E>,
+) -> Result<f64, IvpEventLocalizationError<E>> {
+    if !left_time.is_finite() || !right_time.is_finite() || left_time == right_time {
+        return Err(IvpEventLocalizationError::InvalidTimeInterval {
+            left: left_time,
+            right: right_time,
+        });
+    }
+    if !left_value.is_finite() {
+        return Err(IvpEventLocalizationError::NonFiniteEndpointValue {
+            time: left_time,
+            value: left_value,
+        });
+    }
+    if !right_value.is_finite() {
+        return Err(IvpEventLocalizationError::NonFiniteEndpointValue {
+            time: right_time,
+            value: right_value,
+        });
+    }
+    if !time_tolerance.is_finite() || time_tolerance <= 0.0 {
+        return Err(IvpEventLocalizationError::InvalidTimeTolerance(
+            time_tolerance,
+        ));
+    }
+    if max_iterations == 0 {
+        return Err(IvpEventLocalizationError::ZeroIterationLimit);
+    }
+    if left_value.is_sign_positive() == right_value.is_sign_positive() {
+        return Err(IvpEventLocalizationError::InvalidBracket);
+    }
+
+    for _ in 0..max_iterations {
+        if (right_time - left_time).abs() <= time_tolerance {
+            return match (left_acceptable, right_acceptable) {
+                (true, true) => Ok(if left_value.abs() <= right_value.abs() {
+                    left_time
+                } else {
+                    right_time
+                }),
+                (true, false) => Ok(left_time),
+                (false, true) => Ok(right_time),
+                (false, false) => Err(IvpEventLocalizationError::InvalidBracket),
+            };
+        }
+
+        let middle_time = left_time * 0.5 + right_time * 0.5;
+        if middle_time == left_time || middle_time == right_time {
+            return match (left_acceptable, right_acceptable) {
+                (true, true) => Ok(if left_value.abs() <= right_value.abs() {
+                    left_time
+                } else {
+                    right_time
+                }),
+                (true, false) => Ok(left_time),
+                (false, true) => Ok(right_time),
+                (false, false) => Err(IvpEventLocalizationError::InvalidBracket),
+            };
+        }
+        let (middle_value, middle_acceptable) =
+            evaluate(middle_time).map_err(IvpEventLocalizationError::Evaluation)?;
+        if !middle_value.is_finite() {
+            return Err(IvpEventLocalizationError::NonFiniteInteriorValue {
+                time: middle_time,
+                value: middle_value,
+            });
+        }
+        if middle_value.is_sign_positive() == left_value.is_sign_positive() {
+            left_time = middle_time;
+            left_value = middle_value;
+            left_acceptable = middle_acceptable;
+        } else {
+            right_time = middle_time;
+            right_value = middle_value;
+            right_acceptable = middle_acceptable;
         }
     }
 

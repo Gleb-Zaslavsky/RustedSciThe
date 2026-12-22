@@ -2677,14 +2677,27 @@ impl ODEsolver {
             } else if let Some(events) = self.events.as_mut() {
                 let accepted_time = self.Solver_instance.t;
                 let accepted_state = &self.Solver_instance.y;
-                match events.scan_accepted_segment(
-                    accepted_time,
-                    accepted_state.as_slice(),
-                    |time, output| {
-                        self.Solver_instance
-                            .evaluate_last_accepted_step_into(time, output)
-                    },
-                ) {
+                let scan = if let Some(bounds) = self.state_bounds.as_ref() {
+                    events.scan_accepted_segment_with_state_filter(
+                        accepted_time,
+                        accepted_state.as_slice(),
+                        |time, output| {
+                            self.Solver_instance
+                                .evaluate_last_accepted_step_into(time, output)
+                        },
+                        |time, state| bounds.violation(time, state).is_none(),
+                    )
+                } else {
+                    events.scan_accepted_segment(
+                        accepted_time,
+                        accepted_state.as_slice(),
+                        |time, output| {
+                            self.Solver_instance
+                                .evaluate_last_accepted_step_into(time, output)
+                        },
+                    )
+                };
+                match scan {
                     Ok(terminal) => terminal,
                     Err(error) => {
                         if let Err(error) = self.collect_native_samples_for_last_step(

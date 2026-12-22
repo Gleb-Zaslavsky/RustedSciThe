@@ -502,6 +502,70 @@ fn bdf_terminal_event_localizes_before_bound_at_shifted_time_origin() {
 }
 
 #[test]
+fn bdf_terminal_event_on_upper_bound_never_publishes_outside_state() {
+    use crate::numerical::ivp_events::{IvpEventDefinition, IvpEventDirection, IvpEventOptions};
+
+    for max_step in [0.005, 0.001] {
+        let request = StiffSolverRequest::Bdf {
+            options: BdfSolverOptions::for_bdf(
+                vec![Expr::Const(2.0) / Expr::Var("alpha".into())],
+                vec!["alpha".into()],
+                "t".into(),
+                0.0,
+                DVector::from_element(1, 0.9),
+                0.5,
+                max_step,
+                1e-8,
+                1e-10,
+                None,
+                false,
+                None,
+            ),
+        };
+        let bounds = IvpStateBounds::try_new(vec![Some(0.0)], vec![Some(1.0)]).unwrap();
+        let mut prepared = request
+            .prepare_with_state_bounds(Some(&StiffPreset::default()), bounds)
+            .unwrap();
+        prepared
+            .try_set_events(
+                vec![IvpEventDefinition::new(
+                    "alpha_completion",
+                    Expr::Var("alpha".into()) - Expr::Const(1.0),
+                    IvpEventDirection::Rising,
+                    true,
+                )],
+                IvpEventOptions::try_new(1e-10, 64, 1).unwrap(),
+            )
+            .unwrap();
+
+        let attempt = prepared.try_solve_with_events_report(None);
+        assert!(attempt.report.result.is_ok(), "max_step={max_step}");
+        assert_eq!(
+            attempt.termination,
+            Some(StiffAttemptTermination::TerminalEvent),
+            "max_step={max_step}"
+        );
+        let event = attempt.event_occurrences.unwrap().remove(0);
+        let trajectory = prepared.trajectory_view().unwrap();
+        let endpoint_time = trajectory.axis[trajectory.axis.len() - 1];
+        let endpoint = trajectory.values[(trajectory.values.nrows() - 1, 0)];
+        assert!(
+            event.state[0] <= 1.0,
+            "event crossed hard upper bound: max_step={max_step}, event={event:?}"
+        );
+        assert!(
+            endpoint <= 1.0,
+            "published endpoint crossed hard upper bound: max_step={max_step}, endpoint={endpoint:.17e}"
+        );
+        assert!((event.state[0] - 1.0).abs() <= 2e-8, "{event:?}");
+        assert!((endpoint - 1.0).abs() <= 2e-8, "{endpoint:.17e}");
+        assert!((event.time - 0.0475).abs() <= 2e-8, "{event:?}");
+        assert_eq!(endpoint_time, event.time, "max_step={max_step}");
+        assert_eq!(endpoint, event.state[0], "max_step={max_step}");
+    }
+}
+
+#[test]
 fn bdf_pte_ramp_large_step_reaches_terminal_event_without_bound_failure() {
     use crate::numerical::BDF::BDF_api::BdfTelemetryMode;
     use crate::numerical::ivp_events::{IvpEventDefinition, IvpEventDirection, IvpEventOptions};
